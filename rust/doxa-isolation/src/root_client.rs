@@ -496,10 +496,10 @@ fn home_inventory(home: &Path, families: &[&str]) -> io::Result<Vec<(PathBuf, Pa
                 let name = entry.file_name();
                 if matches!(
                     name.to_str(),
-                    Some(".git" | "hooks" | ".mcp.json" | "mcp.json")
+                    Some(".git" | "hooks" | ".mcp.json" | "mcp.json" | ".credentials.json")
                 ) {
                     return Err(error(
-                        "prepared provider input includes excluded Git/hooks/MCP content",
+                        "prepared provider input includes excluded Git, hook, MCP or credential content",
                     ));
                 }
                 let meta = fs::symlink_metadata(entry.path())?;
@@ -520,9 +520,8 @@ fn home_inventory(home: &Path, families: &[&str]) -> io::Result<Vec<(PathBuf, Pa
                 ));
             }
             let max = match relative.to_str() {
-                Some("claude/.credentials.json" | "codex/auth.json") => 1024 * 1024,
+                Some("codex/auth.json") => 1024 * 1024,
                 Some("claude/settings.json") => 65536,
-                Some("claude/.doxa-logged-out") => 1024,
                 _ => 4 * 1024 * 1024,
             };
             *bytes = bytes
@@ -548,17 +547,15 @@ fn home_inventory(home: &Path, families: &[&str]) -> io::Result<Vec<(PathBuf, Pa
     for family in families {
         match *family {
             "claude" => {
-                for name in [".credentials.json", "settings.json", ".doxa-logged-out"] {
-                    walk(
-                        home,
-                        &Path::new("claude").join(name),
-                        false,
-                        &mut output,
-                        &mut bytes,
-                        &mut entries_seen,
-                        0,
-                    )?;
-                }
+                walk(
+                    home,
+                    Path::new("claude/settings.json"),
+                    false,
+                    &mut output,
+                    &mut bytes,
+                    &mut entries_seen,
+                    0,
+                )?;
                 for name in ["skills", "adopted-plugins"] {
                     walk(
                         home,
@@ -728,6 +725,12 @@ fn provider_inner(
         .providers
         .get(family)
         .ok_or_else(|| error("provider family is not installed for this ROOT session"))?;
+    if family == "claude"
+        && (!provider.environment_keys.iter().any(|key| key == "ANTHROPIC_API_KEY")
+            || command_env(command, "ANTHROPIC_API_KEY").is_none_or(|value| value.is_empty()))
+    {
+        return Err(error("ROOT Claude sessions require an allowed ANTHROPIC_API_KEY"));
+    }
     let mut result = installed.command("provider_exec")?;
     result.args([
         "--family",
@@ -1509,7 +1512,6 @@ mod tests {
                 .map(|(path, _)| path.to_str().unwrap())
                 .collect::<Vec<_>>(),
             [
-                "claude/.credentials.json",
                 "claude/settings.json",
                 "claude/skills/tool/SKILL.md"
             ]
@@ -1519,7 +1521,7 @@ mod tests {
         assert_eq!(codex[0].0, Path::new("codex/auth.json"));
     }
     #[test]
-    fn home_inventory_refuses_links_excluded_hooks_and_public_auth() {
+    fn home_inventory_ignores_legacy_claude_auth_and_refuses_links_and_hooks() {
         let dir = temporary();
         let home = dir.path().join("home");
         private_dir(&home);
@@ -1530,7 +1532,7 @@ mod tests {
             fs::Permissions::from_mode(0o644),
         )
         .unwrap();
-        assert!(home_inventory(&home, &["claude"]).is_err());
+        assert!(home_inventory(&home, &["claude"]).is_ok());
         fs::set_permissions(
             home.join("claude/.credentials.json"),
             fs::Permissions::from_mode(0o600),
@@ -1603,8 +1605,9 @@ mod tests {
         let installed = fixture();
         let mut command = Command::new("claude");
         command.env_remove("ANTHROPIC_API_KEY");
-        let mapped = provider_inner(&command, &manifest, "claude", &installed).unwrap();
-        assert!(!args(&mapped).contains(&"ANTHROPIC_API_KEY".into()));
+        let err = provider_inner(&command, &manifest, "claude", &installed).unwrap_err();
+        assert!(err.to_string().contains("require an allowed ANTHROPIC_API_KEY"));
+        command.env("ANTHROPIC_API_KEY", "fixture");
         command.env("CLAUDE_CONFIG_DIR", "/another/private/home");
         assert!(provider_inner(&command, &manifest, "claude", &installed).is_err());
         assert!(workspace_command(Command::new("sh"), &manifest, &manifest.checkout).is_err());

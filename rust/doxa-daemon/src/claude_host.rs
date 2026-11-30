@@ -944,7 +944,7 @@ fn provider_error(frame: &Value, shared: &Shared) -> Option<String> {
         clean.push('…');
     }
     Some(if auth {
-        format!("Claude authentication expired or was rejected. Open /setup and log in to Claude, or run `claude auth login`, then retry. {clean}")
+        format!("Claude authentication expired or was rejected. Open /setup and log in to Claude, or run `doxa auth login claude`, then retry. {clean}")
     } else {
         format!("Claude provider error: {clean}")
     })
@@ -2410,7 +2410,7 @@ for line in sys.stdin:
         let error = terminal["data"]["error"].as_str().unwrap();
         assert!(error.contains("OAuth session expired"), "{error}");
         assert!(error.contains("/setup"));
-        assert!(error.contains("claude auth login"));
+        assert!(error.contains("doxa auth login claude"));
         assert!(error.contains("[REDACTED:"));
         assert!(!error.contains("abcdefghijkl"));
         assert!(!error.contains("private task"));
@@ -2429,7 +2429,7 @@ for line in sys.stdin:
         assert!(message.contains("[REDACTED:api-key]"));
         assert!(!message.contains("abcdefgh"));
         let message = provider_error(&json!({"type":"error","error":{"type":"authentication_error","message":"Token was rejected"}}), shared).unwrap();
-        assert!(message.contains("claude auth login"));
+        assert!(message.contains("doxa auth login claude"));
         let message = provider_error(
             &json!({"type":"result","is_error":true,"errors":["x".repeat(16*1024+1)]}),
             shared,

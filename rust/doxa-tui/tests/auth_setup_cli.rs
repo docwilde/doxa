@@ -12,14 +12,18 @@ impl Fixture {
 import json,os,sys
 from pathlib import Path
 provider=Path(sys.argv[0]).name
-root=Path(os.environ['HOME']); state=root/(provider+'-signed-in')
+root=Path(os.environ['HOME'])
+profile=Path(os.environ['CLAUDE_CONFIG_DIR']) if provider=='claude' else root
+state=profile/('.credentials.json' if provider=='claude' else 'codex-signed-in')
 args=sys.argv[1:]
 with (root/'calls').open('a') as log: log.write(json.dumps([provider,args])+'\n')
+if provider=='claude':
+ with (root/'claude-profiles').open('a') as log: log.write(json.dumps([str(profile),os.getcwd()])+'\n')
 print('FIXTURE_PRIVATE_CREDENTIAL',flush=True)
 print('https://auth.openai.com/callback?access_token=FIXTURE_PRIVATE_CREDENTIAL',flush=True)
 print('https://auth.openai.com/login?%63lient_secret=FIXTURE_PRIVATE_CREDENTIAL',flush=True)
 status=(provider=='claude' and args==['auth','status']) or (provider=='codex' and args==['login','status'])
-if status: sys.exit(0 if state.exists() else 1)
+if status: sys.exit(0 if state.is_file() and state.read_text()=='fixture state only' else 1)
 login=(provider=='claude' and args==['auth','login']) or (provider=='codex' and args in (['login'],['login','--device-auth']))
 logout=(provider=='claude' and args==['auth','logout']) or (provider=='codex' and args==['logout'])
 if login:
@@ -67,14 +71,20 @@ fn explicit_provider_login_logout_uses_cli_authority_and_filters_private_output(
         let login=fixture.command(&["auth","login",provider]).output().unwrap();
         assert!(login.status.success(),"{}",String::from_utf8_lossy(&login.stderr));
         let output=String::from_utf8_lossy(&login.stdout);
-        assert!(output.contains("completed; login unknown"));assert!(output.contains("redirect_uri=http%3A%2F%2Flocalhost"));assert!(output.contains("ABCD-EFGH"));
+        let expected = if provider == "claude" { "completed; credentials present" } else { "completed; login unknown" };
+        assert!(output.contains(expected), "{output}");assert!(output.contains("redirect_uri=http%3A%2F%2Flocalhost"));assert!(output.contains("ABCD-EFGH"));
         assert!(!output.contains("FIXTURE_PRIVATE_CREDENTIAL"));assert!(!String::from_utf8_lossy(&login.stderr).contains("FIXTURE_PRIVATE_CREDENTIAL"));
         let logout=fixture.command(&["auth","logout",provider]).output().unwrap();
         assert!(logout.status.success());assert!(String::from_utf8_lossy(&logout.stdout).contains("not authenticated"));
     }
     let calls=fs::read_to_string(fixture.root.path().join("calls")).unwrap();
     for expected in [r#"["claude", ["auth", "login"]]"#,r#"["claude", ["auth", "logout"]]"#,r#"["codex", ["login"]]"#,r#"["codex", ["logout"]]"#] { assert!(calls.contains(expected)); }
-    assert!(!fixture.root.path().join("doxa").exists(),"auth operations must not create DOXA credential or transcript files");
+    let state = fixture.root.path().join("doxa");
+    let profiles: Vec<_> = fs::read_dir(&state).unwrap()
+        .map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(profiles, ["claude-cli"]);
+    assert!(!state.join("claude-cli/.credentials.json").exists());
+    assert!(!state.join("claude-cli/projects").exists());
 }
 
 #[test]
@@ -168,41 +178,69 @@ fn explicit_device_login_forwards_only_verified_codex_flag() {
 }
 
 #[test]
-fn stored_expiry_overrides_successful_cli_status_without_refreshing_or_leaking_credentials() {
-    let fixture=Fixture::new();
-    for provider in ["claude","codex"] {
-        // macOS can prefer keychain over this fallback file. Local-only
-        // inspection deliberately cannot establish the active Claude store.
-        if provider=="claude" && cfg!(target_os="macos") {continue;}
-        fs::write(fixture.root.path().join(format!("{provider}-signed-in")),"fixture").unwrap();
-        let base=fixture.root.path().join(if provider=="claude"{"claude"}else{".codex"});
-        fs::create_dir_all(&base).unwrap();
-        if provider=="codex" {fs::write(base.join("config.toml"),"forced_login_method = 'chatgpt'\n").unwrap();}
-        let path=base.join(if provider=="claude"{".credentials.json"}else{"auth.json"});
-        let expired=if provider=="claude" {serde_json::json!({"claudeAiOauth":{
-            "accessToken":"PRIVATE_ACCESS","refreshToken":"PRIVATE_REFRESH","expiresAt":1000}})}
-            else {serde_json::json!({"auth_mode":"chatgpt","tokens":{
-                "access_token":"a.eyJleHAiOjEwMH0.c","refresh_token":"PRIVATE_REFRESH"}})};
-        fs::write(&path,serde_json::to_vec(&expired).unwrap()).unwrap();
-        let before=fs::read(&path).unwrap();
-        let result=fixture.command(&["auth","status",provider]).env("OPENAI_API_KEY","IGNORED_UNRELATED_FIXTURE_KEY").output().unwrap();
-        assert!(result.status.success());let report=String::from_utf8_lossy(&result.stdout);
-        assert!(report.contains("access token expired")&&report.contains("recovery unverified"),"{report}");
-        assert!(!report.contains("PRIVATE_"));assert_eq!(fs::read(&path).unwrap(),before);
-        // Simulate credentials replaced by an explicit provider reauthentication.
-        let renewed=if provider=="claude" {serde_json::json!({"claudeAiOauth":{
-            "accessToken":"RENEWED_ACCESS","refreshToken":"RENEWED_REFRESH","expiresAt":4102444800000u64}})}
-            else {serde_json::json!({"auth_mode":"chatgpt","tokens":{
-                "access_token":"a.eyJleHAiOjQxMDI0NDQ4MDB9.c","refresh_token":"RENEWED_REFRESH"}})};
-        fs::write(&path,serde_json::to_vec(&renewed).unwrap()).unwrap();
-        let result=fixture.command(&["auth","status",provider]).output().unwrap();
-        let report=String::from_utf8_lossy(&result.stdout);
-        assert!(report.contains("credentials present; server validity unverified"),"{report}");
-        assert!(!report.contains("expired")&&!report.contains("RENEWED_"));
+fn claude_auth_migrates_the_private_profile_and_leaves_the_host_login_alone() {
+    let fixture = Fixture::new();
+    let host = fixture.root.path().join("claude");
+    let profile = fixture.root.path().join("doxa/claude-cli");
+    let transcript = profile.join("projects/retained.jsonl");
+    fs::create_dir(&host).unwrap();
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, "retained session").unwrap();
+    let host_credentials = host.join(".credentials.json");
+    let credentials = profile.join(".credentials.json");
+    // The fixture CLI would accept both of these. Neither is evidence that
+    // Claude Code has signed directly into the migrated DOXA profile.
+    fs::write(&host_credentials, "fixture state only").unwrap();
+    fs::write(&credentials, "fixture state only").unwrap();
+
+    let run = |action: &str| {
+        let result = fixture.command(&["auth", action, "claude"]).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        String::from_utf8(result.stdout).unwrap()
+    };
+    assert!(run("status").contains("not authenticated"));
+    assert!(!fixture.root.path().join("calls").exists());
+    assert!(run("login").contains("credentials present"));
+    assert!(run("status").contains("credentials present"));
+    assert_eq!(fs::read_to_string(&credentials).unwrap(), "fixture state only");
+    assert!(run("logout").contains("not authenticated"));
+    assert!(!credentials.exists());
+    assert!(run("status").contains("not authenticated"));
+    assert_eq!(fs::read_to_string(host_credentials).unwrap(), "fixture state only");
+    assert_eq!(fs::read_to_string(transcript).unwrap(), "retained session");
+
+    let profiles = fs::read_to_string(fixture.root.path().join("claude-profiles")).unwrap();
+    assert_eq!(profiles.lines().count(), 6);
+    for line in profiles.lines() {
+        let value: [std::path::PathBuf; 2] = serde_json::from_str(line).unwrap();
+        assert_eq!(value, [profile.clone(), profile.clone()]);
     }
-    let calls=fs::read_to_string(fixture.root.path().join("calls")).unwrap();
-    for line in calls.lines() {
-        let value:serde_json::Value=serde_json::from_str(line).unwrap();
-        assert!(value[1]==serde_json::json!(["login","status"])||value[1]==serde_json::json!(["auth","status"]));
-    }
+}
+
+#[test]
+fn codex_expiry_overrides_successful_cli_status_without_leaking_credentials() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("codex-signed-in"), "fixture state only").unwrap();
+    let base = fixture.root.path().join(".codex");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(base.join("config.toml"), "forced_login_method = 'chatgpt'\n").unwrap();
+    let path = base.join("auth.json");
+    let expired = serde_json::json!({"auth_mode":"chatgpt","tokens":{
+        "access_token":"a.eyJleHAiOjEwMH0.c","refresh_token":"PRIVATE_REFRESH"}});
+    let before = serde_json::to_vec(&expired).unwrap();
+    fs::write(&path, &before).unwrap();
+    let result = fixture.command(&["auth","status","codex"])
+        .env("OPENAI_API_KEY","IGNORED_UNRELATED_FIXTURE_KEY").output().unwrap();
+    assert!(result.status.success());
+    let report = String::from_utf8_lossy(&result.stdout);
+    assert!(report.contains("access token expired") && report.contains("recovery unverified"), "{report}");
+    assert!(!report.contains("PRIVATE_"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let renewed = serde_json::json!({"auth_mode":"chatgpt","tokens":{
+        "access_token":"a.eyJleHAiOjQxMDI0NDQ4MDB9.c","refresh_token":"RENEWED_REFRESH"}});
+    fs::write(&path, serde_json::to_vec(&renewed).unwrap()).unwrap();
+    let result = fixture.command(&["auth","status","codex"]).output().unwrap();
+    let report = String::from_utf8_lossy(&result.stdout);
+    assert!(report.contains("credentials present; server validity unverified"), "{report}");
+    assert!(!report.contains("expired") && !report.contains("RENEWED_"));
 }

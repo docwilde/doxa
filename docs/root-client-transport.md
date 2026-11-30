@@ -27,13 +27,14 @@ prepare/resume require a ready container identity. The callback capability is
 authenticated socket rather than argv.
 
 `prepare` stages the initial independent checkout and only the prepared home
-inventory. Claude inputs are `.credentials.json`, `settings.json`,
-`.doxa-logged-out`, `skills` and `adopted-plugins`; Codex input is `auth.json`.
+inventory. Claude inputs are `settings.json`, `skills` and `adopted-plugins`.
+ROOT Claude uses an `ANTHROPIC_API_KEY` allowed by the installed policy.
+Codex input is `auth.json`.
 Runtime history, generic home files and provider configuration are not
 uploaded. Inputs must be caller-owned and private; symlinks, hardlinks, special
 entries, Git/hooks/MCP entries in snapshots, excessive depth, entry counts or
 byte sizes are refused. Each provider spawn restages its selected family's
-prepared inputs. ROOT preserves existing auth, replaces fixed settings
+prepared inputs. ROOT preserves existing Codex auth, replaces fixed settings
 atomically, and accepts repeated snapshot files only when their bytes match.
 Checkout content is staged only by initial preparation.
 

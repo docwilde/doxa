@@ -239,7 +239,7 @@ impl Manifest {
             "disk_soft_limit_bytes":self.policy.as_ref().and_then(|p|p.disk_soft_limit_bytes),
             "disk_free_floor_bytes":self.policy.as_ref().map(|p|p.disk_free_floor_bytes.unwrap_or(2*1024*1024*1024)),
             "mounts":if self.profile.docker(){vec!["independent checkout","private home","private cache","session hook broker"]}else{vec![]},
-            "credential_exposure":if self.profile.docker(){"only selected provider auth copied to private session home; visible to worker tools"}else{"native provider environment"},
+            "credential_exposure":if self.profile.docker(){"selected provider credentials visible to worker tools"}else{"native provider environment"},
             "can_set_isolation":true});
         if self.profile==Profile::DockerHardened {
             result["engine"]=json!("ROOT-controlled separate-UID rootless Docker");

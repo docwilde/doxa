@@ -270,11 +270,11 @@ class StagingTests(unittest.TestCase):
             return b.receive_staging(self.p, self.receiver, family, initial)
     def test_fixed_checkout_and_private_provider_bytes(self):
         self.entry("src"); self.entry("src/main.py", b"print(1)\n")
-        self.entry("claude", scope="home"); self.entry("claude/.credentials.json", b'{"key":"synthetic"}', "home")
+        self.entry("claude", scope="home"); self.entry("claude/settings.json", b'{}', "home")
         self.finish(); result = self.receive()
         self.assertEqual(result["entry_count"], 4)
         self.assertEqual((self.root/"checkout/src/main.py").read_bytes(), b"print(1)\n")
-        self.assertEqual((self.root/"home/claude/.credentials.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.root/"home/claude/settings.json").stat().st_mode & 0o777, 0o600)
     def test_path_escape_and_other_home_scopes_fail(self):
         for relative in ["../outside", "/outside", "x/../../outside", "x//file", "x/./file"]:
             with self.assertRaises(b.Refused): b.relative_parts(relative)
@@ -283,14 +283,21 @@ class StagingTests(unittest.TestCase):
     def test_symlink_parent_never_followed(self):
         outside = self.root/"outside"; outside.mkdir()
         (self.root/"home/claude").symlink_to(outside, target_is_directory=True)
-        self.entry("claude/.credentials.json", b'{"token":"synthetic"}', "home"); self.finish()
+        self.entry("claude/settings.json", b'{}', "home"); self.finish()
         with self.assertRaises(OSError): self.receive(False, "claude")
-        self.assertFalse((outside/".credentials.json").exists())
-    def test_existing_auth_is_never_overwritten(self):
-        (self.root/"home/claude").mkdir(); existing = self.root/"home/claude/.credentials.json"; existing.write_bytes(b'{"token":"newer"}')
-        self.entry("claude/.credentials.json", b'{"token":"synthetic"}', "home"); self.finish()
-        self.receive(False, "claude")
+        self.assertFalse((outside/"settings.json").exists())
+    def test_existing_codex_auth_is_never_overwritten(self):
+        (self.root/"home/codex").mkdir(); existing = self.root/"home/codex/auth.json"; existing.write_bytes(b'{"token":"newer"}')
+        self.entry("codex/auth.json", b'{"token":"synthetic"}', "home"); self.finish()
+        self.receive(False, "codex")
         self.assertEqual(existing.read_bytes(), b'{"token":"newer"}')
+    def test_claude_credentials_are_refused_by_the_broker(self):
+        self.entry("claude", scope="home")
+        self.entry("claude/.credentials.json", b'{"token":"synthetic"}', "home")
+        self.finish()
+        with self.assertRaisesRegex(b.Refused, "outside fixed prepared inventory"):
+            self.receive(False, "claude")
+        self.assertFalse((self.root/"home/claude/.credentials.json").exists())
     def test_bad_byte_hash_rolls_back_new_files(self):
         self.entry("src"); self.entry("src/data", b"changed", digest="f"*64); self.finish()
         with self.assertRaisesRegex(b.Refused, "digest"): self.receive()

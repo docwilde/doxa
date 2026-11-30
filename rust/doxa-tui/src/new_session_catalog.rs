@@ -35,8 +35,8 @@ fn load_with_auth(engine: Engine, cwd: &Path, authenticated: bool,
             let started = Instant::now();
             let options = LaunchOptions { claude_bin: std::env::var_os("DOXA_CLAUDE_BIN").map(Into::into), ..Default::default() };
             let executable = launch::claude_executable(&options).map_err(|_| "Claude executable unavailable")?;
-            doxa_claude::isolation::sync_credentials(false).map_err(|_| "Claude account unavailable")?;
-            let config_dir = doxa_claude::isolation::config_dir();
+            let config_dir = doxa_claude::isolation::prepare_profile()
+                .map_err(|_| "Claude profile unavailable")?;
             let session = uuid::Uuid::new_v4().to_string();
             let options = doxa_claude::CliOptions {
                 executable: &executable, cwd, session_id: &session, resume: false,

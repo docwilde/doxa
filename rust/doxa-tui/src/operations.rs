@@ -1,5 +1,5 @@
-//! Native setup and provider authentication operations. Provider CLIs own their credentials; only probe
-//! exit status and bounded local expiry hints are observed; CLI output is never displayed.
+//! Native setup and provider authentication operations. Claude Code owns its
+//! credentials. Only allowlisted sign-in progress is displayed.
 
 use std::io;
 use std::sync::atomic::AtomicBool;
@@ -27,8 +27,8 @@ const PROVIDERS: &[Provider] = &[
     Provider { name: "codex", label: "Codex (OpenAI)", binary: "codex", probe: &["login", "status"] },
 ];
 
-fn probe(binary: &Path, args: &[&str], timeout: Duration) -> AuthState {
-    let Ok(mut child) = Command::new(binary).args(args)
+fn probe(command: &mut Command, timeout: Duration) -> AuthState {
+    let Ok(mut child) = command
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .process_group(0).spawn()
     else { return AuthState::Unauthenticated };
@@ -63,11 +63,44 @@ fn locate(binary: &str) -> Option<PathBuf> {
     crate::launch::executable(Path::new(binary)).ok()
 }
 
+fn claude_auth_binary() -> Option<PathBuf> {
+    let options = crate::launch::LaunchOptions {
+        claude_bin: std::env::var_os("DOXA_CLAUDE_BIN").filter(|value| !value.is_empty()).map(Into::into),
+        ..Default::default()
+    };
+    crate::launch::claude_executable(&options).ok()
+}
+
+fn auth_binary(provider: &Provider) -> Option<PathBuf> {
+    if provider.name == "claude" {
+        claude_auth_binary()
+    } else {
+        locate(provider.binary)
+    }
+}
+
+pub(crate) fn claude_status(timeout: Duration) -> AuthState {
+    let Some(binary) = claude_auth_binary() else { return AuthState::Missing };
+    if std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|key| !key.is_empty()) {
+        return AuthState::ApiKey;
+    }
+    if !doxa_claude::isolation::auth_profile_ready() {
+        return AuthState::Unauthenticated;
+    }
+    let profile = doxa_claude::isolation::config_dir();
+    let mut command = Command::new(binary);
+    command.current_dir(&profile).env("CLAUDE_CONFIG_DIR", &profile).args(["auth", "status"]);
+    probe(&mut command, timeout)
+}
+
 fn provider_state(provider: &Provider) -> AuthState {
-    let Some(path) = locate(provider.binary) else { return AuthState::Missing };
-    let local = crate::provider_auth::local(provider.name);
+    if provider.name == "claude" {
+        return claude_status(Duration::from_secs(10));
+    }
+    let Some(path) = auth_binary(provider) else { return AuthState::Missing };
+    let local = crate::provider_auth::local_codex();
     if matches!(local, AuthState::Expired | AuthState::RefreshRequired | AuthState::ApiKey) { return local; }
-    match probe(&path, provider.probe, Duration::from_secs(10)) {
+    match probe(Command::new(path).args(provider.probe), Duration::from_secs(10)) {
         AuthState::Authenticated => if local == AuthState::Present { local } else { AuthState::Unknown },
         other => other,
     }
@@ -131,8 +164,13 @@ pub fn auth_action_request(request: AuthRequest, mut progress: impl FnMut(String
         ("codex", "logout", false) => &["logout"],
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported provider authentication option")),
     };
-    let binary = locate(provider.binary).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "provider CLI not installed"))?;
-    run_auth_cancellable(&binary, args, Duration::from_secs(900), &mut progress, cancel)?;
+    let binary = auth_binary(provider).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "provider CLI not installed"))?;
+    let mut command = Command::new(binary);
+    if provider.name == "claude" {
+        let profile = doxa_claude::isolation::prepare_profile()?;
+        command.current_dir(&profile).env("CLAUDE_CONFIG_DIR", &profile);
+    }
+    run_auth_cancellable(command.args(args), Duration::from_secs(900), &mut progress, cancel)?;
     Ok(format!("{} {} completed; {}", provider.label, request.action, state_text(provider_state(provider))))
 }
 
@@ -231,11 +269,12 @@ fn public_auth_progress(line: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 fn run_auth(binary: &Path, args: &[&str], timeout: Duration, progress: &mut impl FnMut(String)) -> io::Result<()> {
-    run_auth_cancellable(binary, args, timeout, progress, &std::sync::atomic::AtomicBool::new(false))
+    run_auth_cancellable(Command::new(binary).args(args), timeout, progress, &AtomicBool::new(false))
 }
 
-fn run_auth_cancellable(binary: &Path, args: &[&str], timeout: Duration, progress: &mut impl FnMut(String), cancel: &std::sync::atomic::AtomicBool) -> io::Result<()> {
+fn run_auth_cancellable(command: &mut Command, timeout: Duration, progress: &mut impl FnMut(String), cancel: &AtomicBool) -> io::Result<()> {
     use std::os::fd::FromRawFd;
     if cancel.load(std::sync::atomic::Ordering::Acquire) { return Err(io::Error::new(io::ErrorKind::Interrupted, "provider authentication cancelled")); }
     let (mut master, mut slave) = (-1, -1);
@@ -247,7 +286,7 @@ fn run_auth_cancellable(binary: &Path, args: &[&str], timeout: Duration, progres
         libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
         libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
     }
-    let mut child = Command::new(binary).args(args).stdin(terminal.try_clone()?).stdout(terminal.try_clone()?).stderr(terminal).process_group(0).spawn()?;
+    let mut child = command.stdin(terminal.try_clone()?).stdout(terminal.try_clone()?).stderr(terminal).process_group(0).spawn()?;
     let deadline = Instant::now() + timeout;
     let mut pending = String::new();
     let mut reports = AuthProgress::default();
@@ -411,7 +450,7 @@ pub fn setup_report() -> io::Result<String> {
         }
     };
     Ok(format!(
-        "auth state\n{}\n\nSign in with the provider CLI: claude auth login or codex login. Use the masked API-key rows in /setup to save or remove DeepSeek and z.ai credentials.\n\nLORE store\n{lore}\n\nmodel & effort defaults (stored preferences)\nmodel: {}\neffort: {}\n\nUse `doxa settings` or /settings for native preferences.\n\n{}",
+        "auth state\n{}\n\nUse doxa auth login claude or codex login to sign in. Use the masked API-key rows in /setup to save or remove DeepSeek and z.ai credentials.\n\nLORE store\n{lore}\n\nmodel & effort defaults (stored preferences)\nmodel: {}\neffort: {}\n\nUse `doxa settings` or /settings for native preferences.\n\n{}",
         auth_status(None)?, preference(&config, "model", "DOXA_MODEL"),
         preference(&config, "effort", "DOXA_EFFORT"), setup_docker_report(),
     ))
@@ -602,8 +641,8 @@ mod tests {
         // CI may mount its temporary directory noexec. The probe contract is
         // exit status and output isolation, not executing a temporary file.
         let script = script.to_str().unwrap();
-        assert_eq!(probe(Path::new("/bin/sh"), &[script, "ok"], Duration::from_secs(5)), AuthState::Authenticated);
-        assert_eq!(probe(Path::new("/bin/sh"), &[script, "fail"], Duration::from_secs(5)), AuthState::Unauthenticated);
+        assert_eq!(probe(Command::new("/bin/sh").args([script, "ok"]), Duration::from_secs(5)), AuthState::Authenticated);
+        assert_eq!(probe(Command::new("/bin/sh").args([script, "fail"]), Duration::from_secs(5)), AuthState::Unauthenticated);
     }
 
     #[test]
@@ -613,7 +652,7 @@ mod tests {
         fs::write(&script, "#!/bin/sh\nsleep 5\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let start = Instant::now();
-        assert_eq!(probe(Path::new("/bin/sh"), &[script.to_str().unwrap()], Duration::from_millis(10)), AuthState::TimedOut);
+        assert_eq!(probe(Command::new("/bin/sh").arg(script), Duration::from_millis(10)), AuthState::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 
@@ -660,7 +699,7 @@ mod tests {
         assert_eq!(messages, vec!["Open in your browser: https://claude.ai/login"]);
         fs::write(&path, "sleep 5\n").unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(true);
-        assert_eq!(run_auth_cancellable(Path::new("/bin/sh"), &[path.to_str().unwrap()], Duration::from_secs(30), &mut |_| {}, &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(run_auth_cancellable(Command::new("/bin/sh").arg(&path), Duration::from_secs(30), &mut |_| {}, &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(run_auth(Path::new("/bin/sh"), &[path.to_str().unwrap()], Duration::from_millis(20), &mut |_| {}).unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 

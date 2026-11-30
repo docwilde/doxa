@@ -1,4 +1,4 @@
-//! Native Claude Code transport and isolated authentication/artifact snapshots.
+//! Native Claude Code transport and private configuration profiles.
 pub mod cli;
 pub mod catalog;
 pub mod isolation;
