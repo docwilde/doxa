@@ -2312,17 +2312,15 @@ def home_entry_policy(parts, kind, size):
                  and not set(parts[2:]) & {".git", "hooks"}), "provider input directory is outside fixed inventory")
         return "directory"
     relative = "/".join(parts)
-    if relative in {"claude/.credentials.json", "codex/auth.json"}:
+    if relative == "codex/auth.json":
         require(size <= 1024*1024, "credential file exceeds 1 MiB")
         return "preserve-auth"
     if relative == "claude/settings.json":
         require(size <= 65536, "Claude settings exceeds 64 KiB")
         return "replace-config"
-    if relative == "claude/.doxa-logged-out":
-        require(size <= 1024, "logout marker bound")
-        return "create"
     require(parts[0] == "claude" and len(parts) >= 3 and len(parts) <= 24 and parts[1] in {"skills", "adopted-plugins"}
-            and not set(parts[2:]) & {".git", "hooks", ".mcp.json", "mcp.json"} and size <= 4*1024*1024,
+            and not set(parts[2:]) & {".git", "hooks", ".mcp.json", "mcp.json", ".credentials.json"}
+            and size <= 4*1024*1024,
             "provider home file is outside fixed prepared inventory")
     return "create"
 

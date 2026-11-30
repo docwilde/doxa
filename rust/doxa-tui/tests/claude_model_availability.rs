@@ -11,6 +11,8 @@ fn claude_catalog_lists_aliases_and_resolved_ids_without_claiming_authentication
     fs::write(&executable, r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
 pathlib.Path('catalog.pid').write_text(str(os.getpid()))
+profile = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
+assert not (profile / '.credentials.json').exists()
 for line in sys.stdin:
     request = json.loads(line)
     with open('catalog-calls.jsonl', 'a') as calls:
@@ -23,6 +25,11 @@ for line in sys.stdin:
 "#).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let source = home.join(".claude"); fs::create_dir(&source).unwrap();
+    let host_credentials = source.join(".credentials.json");
+    fs::write(&host_credentials, "host-only fixture credential").unwrap();
+    let profile = home.join("doxa/claude-cli");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join(".credentials.json"), "obsolete imported fixture credential").unwrap();
     let record = work.join("catalog.json");
     let catalog = json!({"account":{"tokenSource":"test-only-auth"},"models":[
         {"value":"opus","resolvedModel":"claude-opus-5-5"},
@@ -70,7 +77,8 @@ for line in sys.stdin:
         .map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(requests.len(), 8);
     assert!(requests.iter().all(|r| r["type"] == "control_request" && r["request"]["subtype"] == "initialize"));
-    assert_eq!(fs::read_dir(source).unwrap().count(), 0, "host auth stays untouched");
+    assert_eq!(fs::read_to_string(host_credentials).unwrap(), "host-only fixture credential");
+    assert!(!profile.join(".credentials.json").exists());
     let state: Vec<_> = fs::read_dir(home.join("doxa")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
     assert_eq!(state, ["claude-cli"], "only the existing isolated CLI config is prepared");
 }

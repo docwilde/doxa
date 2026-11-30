@@ -1,9 +1,9 @@
-//! One-direction CLI auth and approved artifact snapshots. Host auth is never written.
+//! Private Claude Code profiles and approved artifact snapshots.
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 fn unsafe_path() -> io::Error {
@@ -37,7 +37,7 @@ fn directory(path: &Path) -> io::Result<()> {
         return Err(unsafe_path());
     }
     if !path.exists() {
-        fs::create_dir_all(path)?;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     }
     let m = fs::symlink_metadata(path)?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
@@ -75,42 +75,56 @@ fn write(path: &Path, data: &[u8]) -> io::Result<()> {
     file.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
-fn oauth(raw: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(raw).ok().is_some_and(|v| {
-        ["accessToken", "refreshToken"].iter().any(|k| {
-            v["claudeAiOauth"][k]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty())
-        })
-    })
-}
-pub fn sync_credentials(force: bool) -> io::Result<bool> {
-    let base = config_dir();
-    directory(&base)?;
-    if base.join(".doxa-logged-out").exists() {
-        return Ok(false);
+const CLI_AUTH_PROFILE: &str = ".doxa-cli-auth-profile";
+
+fn cli_auth_profile(base: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(base.join(CLI_AUTH_PROFILE)) {
+        Ok(meta) if meta.is_file() && meta.uid() == unsafe { libc::geteuid() }
+            && meta.nlink() == 1 && meta.mode() & 0o077 == 0 => Ok(true),
+        Ok(_) => Err(unsafe_path()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
-    let source = user_config_base().join(".credentials.json");
-    let source_bytes = match bytes(&source, 1024 * 1024) {
-        Ok(v) => v,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    let dest = base.join(".credentials.json");
-    if !force {
-        if let (Ok(a), Ok(b), Ok(current)) = (
-            fs::symlink_metadata(&source),
-            fs::symlink_metadata(&dest),
-            bytes(&dest, 1024 * 1024),
-        ) {
-            if b.modified()? >= a.modified()? && (oauth(&current) || !oauth(&source_bytes)) {
-                return Ok(false);
-            }
+}
+
+/// A read-only check for status probes. An old snapshot is never login evidence.
+pub fn auth_profile_ready() -> bool {
+    let base = config_dir();
+    fs::symlink_metadata(&base).is_ok_and(|meta| {
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() }
+    }) && cli_auth_profile(&base).unwrap_or(false)
+}
+
+/// Migrate only the old private profile. Keep its path so Claude's retained
+/// sessions still resume. Claude Code creates and manages all future auth.
+pub fn prepare_profile() -> io::Result<PathBuf> {
+    let base = config_dir();
+    if let Ok(host) = fs::canonicalize(user_config_base()) {
+        if fs::canonicalize(&base).is_ok_and(|private| private == host) {
+            return Err(unsafe_path());
         }
     }
-    write(&dest, &source_bytes)?;
-    Ok(true)
+    directory(&base)?;
+    if cli_auth_profile(&base)? {
+        return Ok(base);
+    }
+    let lock = OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&base)?;
+    doxa_state::lock_exclusive_with_timeout(&lock, std::time::Duration::from_secs(5))?;
+    if !cli_auth_profile(&base)? {
+        // Prior releases put a host credential copy here. Unlink it without
+        // opening it or signing out of the account used by the host CLI.
+        match fs::remove_file(base.join(".credentials.json")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        write(&base.join(CLI_AUTH_PROFILE), b"")?;
+    }
+    Ok(base)
 }
+
 struct ArtifactPolicy {
     plugin: bool,
     root: PathBuf,
@@ -185,7 +199,7 @@ fn copy_tree(
         let entry = entry?;
         let name = entry.file_name();
         let name_text = name.to_string_lossy();
-        if name_text == ".git"
+        if matches!(name_text.as_ref(), ".git" | ".credentials.json")
             || policy.plugin
                 && matches!(
                     name_text.as_ref(),
@@ -197,6 +211,9 @@ fn copy_tree(
         let src = entry.path();
         let dst = dest.join(name);
         let real = policy.resolve(&src)?;
+        if real.file_name().is_some_and(|name| name == ".credentials.json") {
+            continue;
+        }
         let m = fs::metadata(&real)?;
         if m.uid() != unsafe { libc::geteuid() } {
             return Err(unsafe_path());
@@ -262,11 +279,9 @@ pub fn prepare() -> io::Result<PathBuf> {
         io::Error::new(error.kind(), format!("{step} ({:?})", error.kind()))
     }
 
-    let base = config_dir();
-    directory(&base).map_err(|e| failed("open private directory", e))?;
+    let base = prepare_profile().map_err(|e| failed("prepare private profile", e))?;
     write(&base.join("settings.json"), b"{}\n")
         .map_err(|e| failed("write private settings", e))?;
-    sync_credentials(false).map_err(|e| failed("sync credentials", e))?;
     let source = user_config_base().join("skills");
     if source.is_dir() {
         snapshot(&source, &base.join("skills"), false)
@@ -307,35 +322,6 @@ pub fn adopted_plugins() -> io::Result<Vec<PathBuf>> {
     }
     Ok(result)
 }
-pub fn mark_logged_out() -> io::Result<()> {
-    let base = config_dir();
-    directory(&base)?;
-    write(&base.join(".doxa-logged-out"), b"")?;
-    match fs::remove_file(base.join(".credentials.json")) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-pub fn mark_logged_in() -> io::Result<bool> {
-    let marker = config_dir().join(".doxa-logged-out");
-    if marker.exists() {
-        let time = fs::metadata(&marker)?.modified()?;
-        let dest = config_dir().join(".credentials.json");
-        if !bytes(&dest, 1024 * 1024).is_ok_and(|v| oauth(&v))
-            || fs::metadata(&dest)?.modified()? <= time
-        {
-            let source = user_config_base().join(".credentials.json");
-            if fs::metadata(&source)?.modified()? <= time {
-                return Ok(false);
-            }
-        }
-        fs::remove_file(marker)?;
-    }
-    sync_credentials(false)?;
-    Ok(bytes(&config_dir().join(".credentials.json"), 1024 * 1024).is_ok_and(|v| oauth(&v)))
-}
-
 /// Same saved preference used by the native UI; staging remains opt-in.
 pub fn adoption_enabled() -> bool {
     let config = doxa_state::load_config(&config_dir().parent().unwrap().join("config.toml"));

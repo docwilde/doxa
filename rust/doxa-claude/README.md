@@ -28,9 +28,10 @@ state, and transcript scrubbing; the transport alone does not grant tool access.
 
 ## Isolation and resume
 
-[`isolation.rs`](src/isolation.rs) prepares DOXA's private Claude configuration
-and copies authentication in one direction from the user's CLI configuration.
-It does not write host authentication. Startup disables provider auto-memory,
+[`isolation.rs`](src/isolation.rs) prepares DOXA's private Claude configuration.
+Use `doxa auth login claude` to let Claude Code sign directly into it. Upgrading
+retires the old private credential copy once and keeps the existing session
+history. The regular Claude profile is separate. Startup disables provider auto-memory,
 sets `LORE_SKIP=1`, empties inherited setting sources, and supplies an empty
 strict MCP configuration. Approved plugin adoption copies bounded command,
 skill, and agent artifacts while removing executable hook, MCP, and LSP

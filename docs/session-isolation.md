@@ -66,9 +66,9 @@ gateway fails closed. There is no bridge, direct DNS/IP or open-network fallback
 | Claude | `api.anthropic.com`, `platform.claude.com` |
 | Codex | `api.openai.com`, `chatgpt.com`, `auth.openai.com` |
 
-These fixed lists cover inference and credential refresh for existing API-key or
-account authentication. Sign in on the host before launch; each private session
-keeps its refreshed credential snapshot. Custom gateways, Bedrock/Vertex, registry
+These fixed lists cover provider inference and refresh for Codex account
+authentication. Sign in to Codex on the host before launch. For an isolated
+Claude worker, supply `ANTHROPIC_API_KEY`. Custom gateways, Bedrock/Vertex, registry
 downloads, telemetry and arbitrary redirect destinations are not added to these
 lists. Rebuild the reviewed worker image after upgrading DOXA.
 
@@ -152,9 +152,9 @@ shared Git metadata, peer registry, LORE store, SSH agent or Docker socket.
 The image filesystem is read-only; capabilities are dropped and
 no-new-privileges is enabled. Root inside a rootless container maps to its
 unprivileged host Engine owner, and a real write probe verifies this mapping.
-CLI credentials are copied only for the selected provider; tools in that
-container can read those credentials. Canonical DOXA transcripts, LORE,
-approvals and peer routing remain in the host daemon.
+Codex receives its selected credential snapshot. Claude uses the configured
+API key. Worker tools can read credentials available to their provider. Canonical
+DOXA transcripts, LORE, approvals and peer routing remain in the host daemon.
 
 ## ROOT-controlled hardened sessions
 

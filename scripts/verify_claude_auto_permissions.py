@@ -5,8 +5,8 @@
 Two short synthetic subscription turns at most. The first must reach a real
 Bash approval, switch mode without answering it, resolve that exact card and
 execute a private marker script. The second checks a new Bash call in auto.
-Receipts contain allowlisted metadata only; account files and provider text
-are neither printed nor retained by this script.
+Use a dedicated DOXA_HOME signed in with `doxa auth login claude`.
+Receipts contain only allowlisted metadata.
 """
 
 import argparse
@@ -26,7 +26,7 @@ import tempfile
 import time
 import uuid
 
-from verify_native_claude_live import stop_and_wait
+from verify_native_claude_live import live_claude_home, stop_and_wait
 from verify_native_vendors_live import Wire, terminate_group
 
 
@@ -147,6 +147,9 @@ def run(*, model=None):
     parent_value = os.environ.get("TMPDIR")
     if not daemon.is_file() or not daemon.is_absolute() or not claude:
         return {**result, "reason": "missing_native_daemon_or_claude_cli"}
+    home = live_claude_home()
+    if home is None:
+        return {**result, "reason": "set_private_doxa_home_and_run_doxa_auth_login_claude"}
     if not parent_value or not Path(parent_value).is_absolute():
         return {**result, "reason": "short_private_tmpdir_required"}
     parent = Path(parent_value)
@@ -172,8 +175,8 @@ def run(*, model=None):
         wrapper.chmod(0o700)
         environment = {"HOME": str(Path.home()),
                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                       "TMPDIR": str(parent), "DOXA_HOME": str(root / "doxa"),
-                       "DOXA_LORE": "0", "DOXA_AGENT_PEER_SEND": "0",
+                       "TMPDIR": str(parent), "DOXA_HOME": str(home),
+                       "DOXA_ADOPT_PLUGINS": "0", "DOXA_LORE": "0", "DOXA_AGENT_PEER_SEND": "0",
                        "DOXA_WORKTREE": "0", "LORE_ROOT": str(root / "lore"),
                        "LORE_PROJECTS_DIR": str(root / "projects")}
         if os.environ.get("CLAUDE_CONFIG_DIR"):

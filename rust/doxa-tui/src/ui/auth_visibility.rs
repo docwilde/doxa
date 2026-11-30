@@ -13,6 +13,7 @@ pub(super) struct Status {
     pending: Option<Receiver<[(&'static str, AuthState); 2]>>,
     pending_started: Option<Instant>,
     checked: Option<Instant>,
+    claude_checked: Option<Instant>,
     enabled: bool,
     rejected_sessions: HashMap<String, Rejection>,
 }
@@ -24,6 +25,7 @@ enum Rejection {
 impl Status {
     fn invalidate(&mut self) {
         self.checked = None;
+        self.claude_checked = None;
     }
     fn apply(&mut self, rows: [(&'static str, AuthState); 2], now: Instant) -> bool {
         let changed = rows
@@ -93,15 +95,23 @@ impl Status {
             && !cfg!(test)
         {
             let (tx, receiver) = mpsc::sync_channel(1);
+            // Claude uses a subprocess. Keep the short polling interval for
+            // Codex file hints without starting Claude Code every five seconds.
+            let cached_claude = self.claude_checked
+                .filter(|at| now.saturating_duration_since(*at) < Duration::from_secs(60))
+                .and_then(|_| self.states.get("claude").copied());
             if std::thread::Builder::new()
                 .name("host-login-status".into())
                 .spawn(move || {
-                    let _ = tx.send(provider_auth::snapshot());
+                    let _ = tx.send(provider_auth::snapshot(cached_claude));
                 })
                 .is_ok()
             {
                 self.pending = Some(receiver);
                 self.pending_started = Some(now);
+                if cached_claude.is_none() {
+                    self.claude_checked = Some(now);
+                }
             }
             self.checked = Some(now);
         }
@@ -155,8 +165,8 @@ impl App {
                 .rejected_sessions
                 .insert(id.to_owned(), Rejection::Observed);
         } else if event == "turn_done" && data["is_error"] == false && data["operation"].is_null() {
-            // Admission, reconnect and a fresh global credential file are not
-            // proof that this daemon's private credential snapshot recovered.
+            // Admission, reconnect and a fresh local login status do not
+            // establish that the session recovered.
             self.host_auth.rejected_sessions.remove(id);
         }
     }

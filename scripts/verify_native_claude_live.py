@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Opt-in, bounded Claude subscription check against the native daemon.
 
-Only synthetic prompts enter the account. The user's Claude credential is read
-through the normal DOXA isolation path; no account files or replies are logged.
-This is a local release verifier, never a CI test.
+Use a dedicated DOXA_HOME signed in with `doxa auth login claude`. Claude Code
+owns that profile. Only synthetic prompts enter the account and the receipt
+omits account details and replies. This verifier is never run in CI.
 """
 
 import collections
@@ -93,11 +93,31 @@ def stop_and_wait(wire, process):
         raise TimeoutError("native daemon did not exit after stop") from error
 
 
+def live_claude_home():
+    """Require an explicitly selected home prepared for this live check."""
+    value = os.environ.get("DOXA_HOME")
+    if not value:
+        return None
+    home = Path(value)
+    if not home.is_absolute() or home.is_symlink() or not home.is_dir():
+        return None
+    meta = home.stat()
+    if meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+        return None
+    if not (home / "claude-cli/.doxa-cli-auth-profile").is_file():
+        return None
+    return home
+
+
 def run():
     daemon = os.environ.get("DOXA_NATIVE_DAEMON", "")
     claude = shutil.which("claude")
     if not Path(daemon).is_file() or not claude:
         return {"result": "missing_native_daemon_or_claude_cli", "submitted_turns": 0}
+    home = live_claude_home()
+    if home is None:
+        return {"result": "set_private_doxa_home_and_run_doxa_auth_login_claude",
+                "submitted_turns": 0}
     parent = Path(os.environ.get("TMPDIR", str(Path.home() / ".cache/doxa-live")))
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(prefix="c-", dir=parent) as directory:
@@ -120,7 +140,8 @@ def run():
             "HOME": str(Path.home()),
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "TMPDIR": str(parent),
-            "DOXA_HOME": str(root / "doxa"),
+            "DOXA_HOME": str(home),
+            "DOXA_ADOPT_PLUGINS": "0",
             "DOXA_LORE": "0",
             "DOXA_AGENT_PEER_SEND": "0",
             "LORE_ROOT": str(lore),

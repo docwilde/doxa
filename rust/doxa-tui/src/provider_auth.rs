@@ -1,4 +1,4 @@
-//! Read-only host credential hints. No login, refresh, keyring/helper execution or network.
+//! Provider login hints. Claude status comes from its CLI. Codex hints are local.
 use serde_json::Value;
 use std::{
     fs::OpenOptions,
@@ -161,202 +161,96 @@ fn token_state(access: bool, refresh: bool, expiry: Option<u64>, now: u64) -> Au
         _ => AuthState::Unknown,
     }
 }
-fn metadata(provider: &str, value: &Value, now: u64) -> AuthState {
-    if provider == "claude" {
-        let oauth = &value["claudeAiOauth"];
-        token_state(
-            nonempty(&oauth["accessToken"]),
-            nonempty(&oauth["refreshToken"]),
-            oauth["expiresAt"].as_u64().map(|ms| ms / 1000),
-            now,
+fn codex_metadata(value: &Value, now: u64) -> AuthState {
+    let mode = value["auth_mode"].as_str();
+    if nonempty(&value["OPENAI_API_KEY"])
+        && (mode.is_none() || matches!(mode, Some("apikey" | "api_key")))
+    {
+        return AuthState::ApiKey;
+    }
+    if mode.is_some_and(|mode| {
+        !matches!(
+            mode,
+            "chatgpt" | "chatgptAuthTokens" | "chatgpt_auth_tokens"
         )
-    } else {
-        let mode = value["auth_mode"].as_str();
-        if nonempty(&value["OPENAI_API_KEY"])
-            && (mode.is_none() || matches!(mode, Some("apikey" | "api_key")))
-        {
-            return AuthState::ApiKey;
-        }
-        if mode.is_some_and(|mode| {
-            !matches!(
-                mode,
-                "chatgpt" | "chatgptAuthTokens" | "chatgpt_auth_tokens"
-            )
-        }) {
-            return AuthState::Unknown;
-        }
-        let tokens = &value["tokens"];
-        token_state(
-            nonempty(&tokens["access_token"]),
-            nonempty(&tokens["refresh_token"]),
-            tokens["access_token"].as_str().and_then(jwt_expiry),
-            now,
-        )
-    }
-}
-
-fn paths(provider: &str) -> Option<(PathBuf, Option<PathBuf>)> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if provider == "claude" {
-        let base = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home.map(|home| home.join(".claude")))?;
-        Some((base.join(".credentials.json"), None))
-    } else {
-        let base = std::env::var_os("CODEX_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home.map(|home| home.join(".codex")))?;
-        Some((base.join("auth.json"), Some(base.join("config.toml"))))
-    }
-}
-
-#[derive(Default)]
-struct Environment {
-    claude_key: bool,
-    claude_override: bool,
-    codex_override: bool,
-}
-impl Environment {
-    fn current() -> Self {
-        let present = |key: &str| std::env::var_os(key).is_some_and(|value| !value.is_empty());
-        Self {
-            claude_key: present("ANTHROPIC_API_KEY"),
-            claude_override: [
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_USE_VERTEX",
-                "CLAUDE_CODE_USE_FOUNDRY",
-                "ANTHROPIC_PROFILE",
-                "ANTHROPIC_FEDERATION_RULE_ID",
-            ]
-            .into_iter()
-            .any(present),
-            // Native 0.163 app-server and `login status` disable CODEX_API_KEY
-            // env auth; generic OPENAI_API_KEY is not a ChatGPT login override.
-            codex_override: ["CODEX_ACCESS_TOKEN", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"]
-                .into_iter()
-                .any(present),
-        }
-    }
-}
-
-fn optional_json(path: &Path) -> Result<Value, ()> {
-    match owned(path) {
-        Some(raw) => serde_json::from_slice::<Value>(&raw)
-            .ok()
-            .filter(Value::is_object)
-            .ok_or(()),
-        None if matches!(std::fs::symlink_metadata(path),Err(error) if error.kind()==std::io::ErrorKind::NotFound) => {
-            Ok(Value::Null)
-        }
-        None => Err(()),
-    }
-}
-
-pub fn local(provider: &str) -> AuthState {
-    let Some((path, config)) = paths(provider) else {
+    }) {
         return AuthState::Unknown;
-    };
-    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return AuthState::Unknown;
-    };
-    selected_files(
-        provider,
-        &path,
-        config.as_deref(),
-        now.as_secs(),
-        &Environment::current(),
+    }
+    let tokens = &value["tokens"];
+    token_state(
+        nonempty(&tokens["access_token"]),
+        nonempty(&tokens["refresh_token"]),
+        tokens["access_token"].as_str().and_then(jwt_expiry),
+        now,
     )
 }
 
-fn selected_files(
-    provider: &str,
-    path: &Path,
-    config: Option<&Path>,
-    now: u64,
-    env: &Environment,
-) -> AuthState {
-    if provider == "claude" {
-        if env.claude_override {
-            return AuthState::Unknown;
-        }
-        let Ok(settings) = optional_json(&path.with_file_name("settings.json")) else {
-            return AuthState::Unknown;
-        };
-        if settings.get("forceLoginMethod").is_some()
-            || settings.get("forceLoginOrgUUID").is_some()
-            || settings["env"].as_object().is_some_and(|vars| {
-                vars.keys()
-                    .any(|key| key.starts_with("ANTHROPIC_") || key.starts_with("CLAUDE_CODE_"))
-            })
-        {
-            return AuthState::Unknown;
-        }
-        // Noninteractive Claude uses a supplied API key ahead of apiKeyHelper
-        // and saved OAuth. Merely configured keys remain explicitly unverified.
-        if env.claude_key {
-            return AuthState::ApiKey;
-        }
-        if settings.get("apiKeyHelper").is_some() || cfg!(target_os = "macos") {
-            return AuthState::Unknown;
-        }
-    } else if env.codex_override {
+pub fn local_codex() -> AuthState {
+    // Native app-server and `login status` ignore CODEX_API_KEY. An exported
+    // OPENAI_API_KEY also does not override the selected ChatGPT login.
+    if ["CODEX_ACCESS_TOKEN", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+    {
         return AuthState::Unknown;
     }
-    local_files(provider, path, config, now)
+    let Some(base) = std::env::var_os("CODEX_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
+    else { return AuthState::Unknown };
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return AuthState::Unknown;
+    };
+    local_files(&base.join("auth.json"), &base.join("config.toml"), now.as_secs())
 }
 
-fn local_files(provider: &str, path: &Path, config: Option<&Path>, now: u64) -> AuthState {
+fn local_files(path: &Path, config: &Path, now: u64) -> AuthState {
     let mut forced = None;
-    if let Some(config) = config {
-        if let Some(raw) = owned(config) {
-            let Some(parsed) = std::str::from_utf8(&raw)
-                .ok()
-                .and_then(|raw| raw.parse::<toml::Table>().ok())
-            else {
-                return AuthState::Unknown;
-            };
-            // A file may be stale and ignored by an explicitly selected
-            // keyring, helper or future store. Never infer that it is active.
-            if parsed
-                .get("cli_auth_credentials_store")
-                .is_some_and(|store| store.as_str() != Some("file"))
-            {
-                return AuthState::Unknown;
-            }
-            if parsed.contains_key("profile")
-                || parsed
-                    .get("model_provider")
-                    .is_some_and(|provider| provider.as_str() != Some("openai"))
-                || parsed
-                    .get("model_providers")
-                    .and_then(toml::Value::as_table)
-                    .is_some_and(|providers| providers.contains_key("openai"))
-            {
-                return AuthState::Unknown;
-            }
-            if let Some(method) = parsed.get("forced_login_method") {
-                forced = match method.as_str() {
-                    Some("api") => Some(false),
-                    Some("chatgpt") => Some(true),
-                    _ => return AuthState::Unknown,
-                };
-            }
-        } else if !matches!(std::fs::symlink_metadata(config),Err(error) if error.kind()==std::io::ErrorKind::NotFound)
+    if let Some(raw) = owned(config) {
+        let Some(parsed) = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|raw| raw.parse::<toml::Table>().ok())
+        else {
+            return AuthState::Unknown;
+        };
+        // A file may be stale and ignored by an explicitly selected
+        // keyring, helper or future store. Never infer that it is active.
+        if parsed
+            .get("cli_auth_credentials_store")
+            .is_some_and(|store| store.as_str() != Some("file"))
         {
             return AuthState::Unknown;
         }
+        if parsed.contains_key("profile")
+            || parsed
+                .get("model_provider")
+                .is_some_and(|provider| provider.as_str() != Some("openai"))
+            || parsed
+                .get("model_providers")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|providers| providers.contains_key("openai"))
+        {
+            return AuthState::Unknown;
+        }
+        if let Some(method) = parsed.get("forced_login_method") {
+            forced = match method.as_str() {
+                Some("api") => Some(false),
+                Some("chatgpt") => Some(true),
+                _ => return AuthState::Unknown,
+            };
+        }
+    } else if !matches!(std::fs::symlink_metadata(config),Err(error) if error.kind()==std::io::ErrorKind::NotFound)
+    {
+        return AuthState::Unknown;
     }
-    let Some(raw) = owned(&path) else {
+    let Some(raw) = owned(path) else {
         return AuthState::Unknown;
     };
     let Some(value) = serde_json::from_slice::<Value>(&raw).ok() else {
         return AuthState::Unknown;
     };
-    let state = metadata(provider, &value, now);
+    let state = codex_metadata(&value, now);
     if matches!(forced, Some(true)) && state == AuthState::ApiKey
         || matches!(forced, Some(false)) && state != AuthState::ApiKey
     {
@@ -366,15 +260,18 @@ fn local_files(provider: &str, path: &Path, config: Option<&Path>, now: u64) -> 
     }
 }
 
-pub fn snapshot() -> [(&'static str, AuthState); 2] {
-    ["claude", "codex"].map(|provider| {
-        let state = if crate::launch::executable(Path::new(provider)).is_err() {
-            AuthState::Missing
-        } else {
-            local(provider)
-        };
-        (provider, state)
-    })
+pub fn snapshot(cached_claude: Option<AuthState>) -> [(&'static str, AuthState); 2] {
+    let codex = if crate::launch::executable(Path::new("codex")).is_ok() {
+        local_codex()
+    } else {
+        AuthState::Missing
+    };
+    [
+        ("claude", cached_claude.unwrap_or_else(|| {
+            crate::operations::claude_status(std::time::Duration::from_secs(1))
+        })),
+        ("codex", codex),
+    ]
 }
 
 #[cfg(test)]
@@ -384,7 +281,7 @@ mod tests {
     #[test]
     fn native_refresh_rejections_and_wrapped_claude_login_failures_are_recognized() {
         for error in [
-            "Claude session unavailable: Claude authentication expired or was rejected. Open /setup and log in to Claude, or run `claude auth login`, then retry.",
+            "Claude session unavailable: Claude authentication expired or was rejected. Open /setup and log in to Claude, or run `doxa auth login claude`, then retry.",
             "Claude provider error: Login expired · Please run /login",
             "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
             "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
@@ -416,31 +313,20 @@ mod tests {
         assert!(!historical_rejection(&snapshot(&unrelated), "codex"));
     }
     #[test]
-    fn expired_access_is_not_authenticated_even_with_cli_success_and_refresh_is_not_rejection() {
-        let mut value = json!({"claudeAiOauth":{"accessToken":"PRIVATE","expiresAt":100000,"refreshToken":"RECOVERABLE"}});
-        assert_eq!(metadata("claude", &value, 101), AuthState::RefreshRequired);
-        value["claudeAiOauth"]["refreshToken"] = Value::Null;
-        assert_eq!(metadata("claude", &value, 101), AuthState::Expired);
-        value["claudeAiOauth"]["expiresAt"] = json!(200000);
-        assert_eq!(metadata("claude", &value, 101), AuthState::Present);
-        assert!(!AuthState::RefreshRequired.text().contains("PRIVATE"));
-    }
-    #[test]
     fn codex_access_expiry_and_api_keys_are_separate() {
         // eyJleHAiOjEwMH0 is {"exp":100}; no signature or server validation implied.
         let value = json!({"auth_mode":"chatgpt","tokens":{"access_token":"a.eyJleHAiOjEwMH0.c","refresh_token":"r"}});
-        assert_eq!(metadata("codex", &value, 101), AuthState::RefreshRequired);
-        assert_eq!(metadata("codex", &value, 99), AuthState::Present);
+        assert_eq!(codex_metadata(&value, 101), AuthState::RefreshRequired);
+        assert_eq!(codex_metadata(&value, 99), AuthState::Present);
         assert_eq!(
-            metadata(
-                "codex",
+            codex_metadata(
                 &json!({"auth_mode":"apikey","OPENAI_API_KEY":"private"}),
                 101
             ),
             AuthState::ApiKey
         );
         assert_eq!(
-            metadata("codex", &json!({"tokens":{"access_token":"opaque"}}), 101),
+            codex_metadata(&json!({"tokens":{"access_token":"opaque"}}), 101),
             AuthState::Unknown
         );
     }
@@ -462,7 +348,7 @@ mod tests {
         let auth = dir.path().join("auth.json");
         let config = dir.path().join("config.toml");
         assert_eq!(
-            local_files("codex", &auth, Some(&config), 99),
+            local_files(&auth, &config, 99),
             AuthState::Unknown
         );
         std::fs::write(
@@ -471,7 +357,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            local_files("codex", &auth, Some(&config), 99),
+            local_files(&auth, &config, 99),
             AuthState::Present
         );
         for setting in [
@@ -482,89 +368,26 @@ mod tests {
         ] {
             std::fs::write(&config, setting).unwrap();
             assert_eq!(
-                local_files("codex", &auth, Some(&config), 99),
+                local_files(&auth, &config, 99),
                 AuthState::Unknown,
                 "{setting}"
             );
         }
         std::fs::write(&config, "cli_auth_credentials_store = 'file'").unwrap();
         assert_eq!(
-            local_files("codex", &auth, Some(&config), 99),
+            local_files(&auth, &config, 99),
             AuthState::Present
         );
     }
     #[test]
-    fn inactive_oauth_files_do_not_override_helpers_env_tokens_or_forced_api_mode() {
+    fn codex_forced_api_mode_ignores_expired_subscription_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let auth = dir.path().join("auth.json");
         let config = dir.path().join("config.toml");
         std::fs::write(&auth,br#"{"auth_mode":"chatgpt","tokens":{"access_token":"a.eyJleHAiOjEwMH0.c","refresh_token":"r"}}"#).unwrap();
         std::fs::write(&config, "forced_login_method = 'chatgpt'").unwrap();
-        // OPENAI_API_KEY is intentionally not an input to native app-server
-        // auth selection; an unrelated exported key cannot hide this expiry.
-        assert_eq!(
-            selected_files("codex", &auth, Some(&config), 101, &Environment::default()),
-            AuthState::RefreshRequired
-        );
+        assert_eq!(local_files(&auth, &config, 101), AuthState::RefreshRequired);
         std::fs::write(&config, "forced_login_method = 'api'").unwrap();
-        assert_eq!(
-            selected_files("codex", &auth, Some(&config), 101, &Environment::default()),
-            AuthState::Unknown
-        );
-        std::fs::write(&config, "").unwrap();
-        assert_eq!(
-            selected_files(
-                "codex",
-                &auth,
-                Some(&config),
-                101,
-                &Environment {
-                    codex_override: true,
-                    ..Environment::default()
-                }
-            ),
-            AuthState::Unknown
-        );
-        let claude = dir.path().join(".credentials.json");
-        std::fs::write(
-            &claude,
-            br#"{"claudeAiOauth":{"accessToken":"private","expiresAt":1000}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            selected_files(
-                "claude",
-                &claude,
-                None,
-                101,
-                &Environment {
-                    claude_override: true,
-                    ..Environment::default()
-                }
-            ),
-            AuthState::Unknown
-        );
-        std::fs::write(
-            dir.path().join("settings.json"),
-            br#"{"apiKeyHelper":"never execute this helper"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            selected_files("claude", &claude, None, 101, &Environment::default()),
-            AuthState::Unknown
-        );
-        assert_eq!(
-            selected_files(
-                "claude",
-                &claude,
-                None,
-                101,
-                &Environment {
-                    claude_key: true,
-                    ..Environment::default()
-                }
-            ),
-            AuthState::ApiKey
-        );
+        assert_eq!(local_files(&auth, &config, 101), AuthState::Unknown);
     }
 }
