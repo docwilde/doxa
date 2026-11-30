@@ -5,6 +5,7 @@ DOXA keeps one engine per session. The model picker shows choices reported by or
 ## Contents
 
 - [At a glance](#at-a-glance)
+- [Tool evidence](#tool-evidence)
 - [Antigravity preview](#antigravity-preview)
 - [Review and accounting](#review-and-accounting)
 - [Platform limits](#platform-limits)
@@ -15,7 +16,7 @@ DOXA keeps one engine per session. The model picker shows choices reported by or
 | Capability | Claude | Codex | DeepSeek | GLM | Router (opt-in) |
 | --- | --- | --- | --- | --- | --- |
 | Connection | Claude Code CLI | Protected private app server | Rust API client | Rust API client | Jev/SubQ selection + configured API or authenticated native CLI target |
-| Authentication | Claude CLI login | Codex CLI login | `DEEPSEEK_API_KEY` or `/setup` | `ZAI_API_KEY` or `/setup` | API credentials / current CLI account; `TYPESAFE_API_KEY` / `SUBQ_API_KEY` for decision service |
+| Authentication | `doxa auth login claude` or `ANTHROPIC_API_KEY` | Codex CLI login | `DEEPSEEK_API_KEY` or `/setup` | `ZAI_API_KEY` or `/setup` | API credentials / current CLI account; `TYPESAFE_API_KEY` / `SUBQ_API_KEY` for decision service |
 | Session recovery | Verified native conversation | Same protected thread | Durable DOXA conversation | Durable DOXA conversation | Explicit same-config hash resume; canonical router history + private native worker proof |
 | Model change | Idle session, verified against CLI settings | Next turn on same thread | Idle session, catalog choice | Idle session, catalog choice | Idle `/model auto` or exact configured target ID |
 | Reasoning effort | Reported choices | Reported choices | Model-dependent | Model-dependent | Fixed per configured target; effective effort in route status |
@@ -43,6 +44,12 @@ history keeps the label, not the pixels. Router image turns narrow eligibility
 to image-capable API targets and require an image-capable pin or fallback.
 Legacy Codex exec refuses images; PDF and remote-hub attachment submission
 remain unsupported. See [attachment formats and limits](terminal-images.md#prompt-attachments).
+
+## Tool evidence
+
+When LORE is enabled, DOXA records structured tool successes and failures from Claude, Codex, Antigravity, DeepSeek, and GLM. In Router sessions, each observation carries the selected worker’s engine. The daemon records up to 128 observations per turn with a call ID, tool kind or name, and reported outcome. Tool arguments, output text, and error text stay out of the evidence store.
+
+Run `lore tool-evidence list` in the project to review the observations. Set `LORE_TOOL_EVIDENCE=0` to disable recording. When Claude Code, Codex, or Antigravity runs outside DOXA, the corresponding LORE plugin supplies its own hooks. [LORE tool evidence](https://github.com/docwilde/LORE/blob/main/docs/tool-evidence.md).
 
 ## Antigravity preview
 

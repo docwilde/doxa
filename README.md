@@ -40,13 +40,14 @@ doxa new --engine codex
 doxa list
 ```
 
-Choose an installed engine in place of `codex`. Claude needs its CLI; protected Codex needs its private provider build on Linux. DeepSeek and GLM need API credentials through `/setup` or environment variables. `doxa help` lists CLI commands. From a checkout, use `./task build`, `./task run`, or `./task install`. The repository's `./task` is a development shell script; the leading `./` distinguishes it from Taskwarrior or another installed `task` command. `./task install` installs committed `HEAD`; commit changes before installing them.
+Choose an installed engine in place of `codex`. Install Claude Code and run `doxa auth login claude` to sign in to DOXA’s private profile. If you used Claude in an earlier DOXA release, sign in again once after upgrading and reopen your saved sessions. Protected Codex needs its private provider build on Linux. DeepSeek and GLM need API credentials through `/setup` or environment variables. `doxa help` lists CLI commands. From a checkout, use `./task build`, `./task run`, or `./task install`. The repository's `./task` is a development shell script; the leading `./` distinguishes it from Taskwarrior or another installed `task` command. `./task install` installs committed `HEAD`; commit changes before installing them.
 
 ## Recent development
 
 DOXA **2.0.0-beta.91** includes **LORE 0.62.36** and protected **Codex 0.172.0**.
 
-- **Tool evidence.** DOXA records provider-reported tool outcomes in LORE by default. Link relevant observations to beliefs or an exact learned recipe revision. Set `LORE_TOOL_EVIDENCE=0` to turn recording off. [Tool evidence](https://github.com/docwilde/LORE/blob/main/docs/tool-evidence.md).
+- **Claude sign-in.** Claude Code manages its own credentials for DOXA’s private profile. Use `doxa auth login claude`, `doxa auth status claude`, or `doxa auth logout claude`. [Runtime setup](rust/README.md#install-and-build).
+- **Tool evidence.** DOXA records structured tool successes and failures from Claude, Codex, Antigravity, DeepSeek, and GLM in LORE by default. Router attributes each observation to the selected worker. Review them with `lore tool-evidence list` or set `LORE_TOOL_EVIDENCE=0` to turn recording off. [Engine coverage](docs/engine-capabilities.md#tool-evidence).
 - **Reproducible provider installation.** The installer and updater use a fixed Git diff format, so local algorithm, context, prefix and abbreviation settings preserve the reviewed patch identity.
 - **Model availability.** `doxa model-facts ENGINE MODEL --check-availability` checks the Codex account or DeepSeek API catalog. Try `doxa model-facts claude opus --check-availability` to inspect advertised Claude aliases and resolved IDs, including `[1m]` variants. DOXA resolves mise wrappers to the installed Claude CLI. Claude account authentication and entitlement remain unverified, and GLM availability remains `unknown`. [Model facts](docs/engine-capabilities.md).
 - **Images for API workers.** DeepSeek `deepseek-flash` and eligible Router API targets accept image attachments. DOXA requires documented vision support, an image token bound and a price bound. GLM images remain unavailable until all three facts are sourced. [Image input](docs/terminal-images.md#prompt-attachments).
@@ -71,7 +72,7 @@ The [Rust guide](rust/README.md) covers keys, session recovery, worktrees, setti
 
 | Engine | Connection | Setup |
 | --- | --- | --- |
-| Claude | Claude Code CLI | Sign in with the CLI. |
+| Claude | Claude Code CLI | Use `doxa auth login claude` for the private profile, or provide `ANTHROPIC_API_KEY`. |
 | Codex | Protected private app server | Linux build and Codex sign-in. |
 | Antigravity (Linux preview) | Google Antigravity CLI over ACP | Install `agy` and sign in with Google. [Setup and LORE](docs/antigravity.md). |
 | DeepSeek | Rust API client | Supply an API key. |
