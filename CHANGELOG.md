@@ -5,6 +5,17 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.92 — 2026-11-30
+
+**Claude sign-in**
+
+- Run **`doxa auth login claude`** to sign in directly to DOXA’s private profile. Upgrades retire the old credential copy and keep saved sessions.
+- Route **`doxa auth status claude`** and **`doxa auth logout claude`** to the same profile. ROOT Docker sessions use an approved **`ANTHROPIC_API_KEY`**.
+
+**Tool evidence**
+
+- Document LORE recording for Claude, Codex, Antigravity, DeepSeek, and GLM, including attribution to the selected Router worker.
+
 ## 2.0.0-beta.91 — 2026-11-26
 
 **LORE**

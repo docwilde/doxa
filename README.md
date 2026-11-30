@@ -44,7 +44,7 @@ Choose an installed engine in place of `codex`. Install Claude Code and run `dox
 
 ## Recent development
 
-DOXA **2.0.0-beta.91** includes **LORE 0.62.36** and protected **Codex 0.172.0**.
+DOXA **2.0.0-beta.92** includes **LORE 0.62.36** and protected **Codex 0.172.0**.
 
 - **Claude sign-in.** Claude Code manages its own credentials for DOXA’s private profile. Use `doxa auth login claude`, `doxa auth status claude`, or `doxa auth logout claude`. [Runtime setup](rust/README.md#install-and-build).
 - **Tool evidence.** DOXA records structured tool successes and failures from Claude, Codex, Antigravity, DeepSeek, and GLM in LORE by default. Router attributes each observation to the selected worker. Review them with `lore tool-evidence list` or set `LORE_TOOL_EVIDENCE=0` to turn recording off. [Engine coverage](docs/engine-capabilities.md#tool-evidence).
