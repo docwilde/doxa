@@ -615,7 +615,7 @@ dependencies = [
 name = "doxa-lore"
 version = "2.0.0-beta.92"
 dependencies = [
- "doxa-codegraph 2.0.0-beta.91",
+ "doxa-codegraph 2.0.0-beta.92",
  "doxa-state",
  "doxa-vendors",
  "libc",
@@ -757,7 +757,7 @@ version = "2.0.0-beta.92"
 dependencies = [
  "crossterm",
  "doxa-claude",
- "doxa-codegraph 2.0.0-beta.91",
+ "doxa-codegraph 2.0.0-beta.92",
  "doxa-engines",
  "doxa-fleet",
  "doxa-input",
