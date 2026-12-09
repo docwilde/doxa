@@ -154,7 +154,31 @@ pub fn auth_action_cancellable(name: &str, action: &str, progress: impl FnMut(St
     auth_action_request(request, progress, cancel)
 }
 
-pub fn auth_action_request(request: AuthRequest, mut progress: impl FnMut(String), cancel: &std::sync::atomic::AtomicBool) -> io::Result<String> {
+pub fn auth_action_request(request: AuthRequest, progress: impl FnMut(String), cancel: &std::sync::atomic::AtomicBool) -> io::Result<String> {
+    auth_action_request_with_codes(request, progress, cancel, None)
+}
+
+/// Terminal form of a provider login or logout. When Claude asks for the code
+/// its sign-in page shows, one line typed or pasted on stdin answers it.
+pub fn auth_action_terminal(request: AuthRequest) -> io::Result<String> {
+    let (sender, codes) = std::sync::mpsc::channel();
+    if request.provider == "claude" && request.action == "login" {
+        thread::spawn(move || {
+            let mut line = String::new();
+            while io::stdin().read_line(&mut line).is_ok_and(|count| count > 0) {
+                if sender.send(line.trim().to_owned()).is_err() { break; }
+                line.clear();
+            }
+        });
+    }
+    auth_action_request_with_codes(request, |message| println!("{message}"), &AtomicBool::new(false), Some(&codes))
+}
+
+/// Like auth_action_request. `codes` answers Claude's paste prompt: a code is
+/// written to the login only after that prompt appeared, and only if it passes
+/// `valid_auth_code`. Nothing else ever reaches the provider CLI's input.
+pub fn auth_action_request_with_codes(request: AuthRequest, mut progress: impl FnMut(String), cancel: &std::sync::atomic::AtomicBool,
+    codes: Option<&std::sync::mpsc::Receiver<String>>) -> io::Result<String> {
     let provider = PROVIDERS.iter().find(|p| p.name == request.provider).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "choose claude or codex explicitly"))?;
     let args: &[&str] = match (request.provider, request.action, request.device_auth) {
         ("claude", "login", false) => &["auth", "login"],
@@ -170,7 +194,7 @@ pub fn auth_action_request(request: AuthRequest, mut progress: impl FnMut(String
         let profile = doxa_claude::isolation::prepare_profile()?;
         command.current_dir(&profile).env("CLAUDE_CONFIG_DIR", &profile);
     }
-    run_auth_cancellable(command.args(args), Duration::from_secs(900), &mut progress, cancel)?;
+    run_auth_with_codes(command.args(args), Duration::from_secs(900), &mut progress, cancel, codes)?;
     Ok(format!("{} {} completed; {}", provider.label, request.action, state_text(provider_state(provider))))
 }
 
@@ -252,6 +276,19 @@ impl AuthProgress {
 /// terminal can recognise it and the TUI can copy it with one key.
 pub const AUTH_LINK_HEADING: &str = "Open this link in your browser:";
 
+/// Reported once Claude waits for the code its sign-in page shows. A remote
+/// browser cannot reach the login's local callback, so the user pastes it.
+pub const AUTH_CODE_PROMPT: &str = "Paste the code your browser shows after sign-in, then press Enter.";
+
+/// A sign-in code is one line of printable ASCII with no spaces.
+pub fn valid_auth_code(code: &str) -> bool {
+    (1..=2048).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn asks_for_auth_code(text: &str) -> bool {
+    strip_auth_ansi(text).is_some_and(|clean| clean.to_ascii_lowercase().contains("paste code here"))
+}
+
 /// The public sign-in link carried by a progress message, if it has one.
 pub fn auth_progress_link(message: &str) -> Option<&str> {
     let (heading, link) = message.split_once('\n')?;
@@ -284,7 +321,14 @@ fn run_auth(binary: &Path, args: &[&str], timeout: Duration, progress: &mut impl
     run_auth_cancellable(Command::new(binary).args(args), timeout, progress, &AtomicBool::new(false))
 }
 
+#[cfg(test)]
 fn run_auth_cancellable(command: &mut Command, timeout: Duration, progress: &mut impl FnMut(String), cancel: &AtomicBool) -> io::Result<()> {
+    run_auth_with_codes(command, timeout, progress, cancel, None)
+}
+
+fn run_auth_with_codes(command: &mut Command, timeout: Duration, progress: &mut impl FnMut(String), cancel: &AtomicBool,
+    codes: Option<&std::sync::mpsc::Receiver<String>>) -> io::Result<()> {
+    use std::io::Write;
     use std::os::fd::FromRawFd;
     if cancel.load(std::sync::atomic::Ordering::Acquire) { return Err(io::Error::new(io::ErrorKind::Interrupted, "provider authentication cancelled")); }
     let (mut master, mut slave) = (-1, -1);
@@ -300,6 +344,7 @@ fn run_auth_cancellable(command: &mut Command, timeout: Duration, progress: &mut
     let deadline = Instant::now() + timeout;
     let mut pending = String::new();
     let mut reports = AuthProgress::default();
+    let mut awaiting_code = false;
     loop {
         let mut bytes = [0u8; 4096];
         if let Ok(count) = reader.read(&mut bytes) {
@@ -307,9 +352,37 @@ fn run_auth_cancellable(command: &mut Command, timeout: Duration, progress: &mut
             while let Some(end) = pending.find(['\n', '\r']) {
                 let line = pending[..end].to_owned();
                 pending.drain(..=end);
-                if let Some(value) = reports.line(&line) { progress(value); }
+                if codes.is_some() && !awaiting_code && asks_for_auth_code(&line) {
+                    awaiting_code = true; progress(AUTH_CODE_PROMPT.into());
+                } else if let Some(value) = reports.line(&line) { progress(value); }
+            }
+            // Claude leaves its paste prompt open without a line ending.
+            if codes.is_some() && !awaiting_code && asks_for_auth_code(&pending) {
+                awaiting_code = true; progress(AUTH_CODE_PROMPT.into());
             }
             if pending.len() > 8192 { pending.clear(); }
+        }
+        // Input from before the prompt cannot be an answer to it.
+        if let Some(codes) = codes.filter(|_| !awaiting_code) { while codes.try_recv().is_ok() {} }
+        if let Some(code) = codes.filter(|_| awaiting_code).and_then(|codes| codes.try_recv().ok()) {
+            if valid_auth_code(&code) {
+                let mut input = code.into_bytes(); input.push(b'\r');
+                let mut written = 0; let started = Instant::now();
+                while written < input.len() && started.elapsed() < Duration::from_secs(2) {
+                    match reader.write(&input[written..]) {
+                        Ok(count) => written += count,
+                        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => thread::sleep(Duration::from_millis(5)),
+                        Err(error) => return Err(error),
+                    }
+                }
+                // The CLI echoes the code after its prompt. Drop that partial
+                // line so neither the code nor a second prompt is reported.
+                pending.clear(); awaiting_code = false;
+                progress(if written == input.len() { "Code sent; finishing sign-in…" } else { "The sign-in code could not be sent; paste it again" }.into());
+                if written != input.len() { awaiting_code = true; }
+            } else {
+                progress("Code not sent: paste the single line your browser shows".into());
+            }
         }
         if let Some(status) = child.try_wait()? {
             if status.success() { return Ok(()); }
@@ -697,6 +770,36 @@ mod tests {
         assert_eq!(public_auth_progress("https://auth.openai.com/login?state=public"), Some("Open this link in your browser:\nhttps://auth.openai.com/login?state=public".into()));
         assert_eq!(public_auth_progress("https://claude.ai/login?redirect_uri=http%3A%2F%2Flocalhost&scope=user%3Ainference"), Some("Open this link in your browser:\nhttps://claude.ai/login?redirect_uri=http%3A%2F%2Flocalhost&scope=user%3Ainference".into()));
         assert_eq!(public_auth_progress("Device code: ABCD-EFGH"), Some("Device code: ABCD-EFGH".into()));
+    }
+
+    #[test]
+    fn pasted_sign_in_code_reaches_claude_only_after_its_prompt_and_is_never_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (script, answer) = (dir.path().join("login.sh"), dir.path().join("answer"));
+        fs::write(&script, concat!(
+            "printf 'If the browser did not open, visit:\\r\\nhttps://claude.ai/oauth/authorize?SYNTHETIC\\r\\n'\n",
+            "sleep 0.3\n",
+            "printf 'Paste code here if prompted > '\n",
+            "IFS= read -r line\n",
+            "printf '%s' \"$line\" > \"$1\"\n",
+            "printf '\\r\\nLogin successful\\r\\n'\n")).unwrap();
+        let (sender, codes) = std::sync::mpsc::channel();
+        sender.send("EARLY-INPUT".to_owned()).unwrap();
+        let code = "SYNTHETIC-sign-in-code#state_123";
+        let mut messages = Vec::new();
+        run_auth_with_codes(Command::new("/bin/sh").arg(&script).arg(&answer), Duration::from_secs(10), &mut |message: String| {
+            if message == AUTH_CODE_PROMPT { sender.send("has a space".into()).unwrap(); sender.send(code.into()).unwrap(); }
+            messages.push(message);
+        }, &AtomicBool::new(false), Some(&codes)).unwrap();
+        assert_eq!(fs::read_to_string(&answer).unwrap(), code, "only the code after the prompt is typed");
+        assert_eq!(messages, vec![
+            format!("{AUTH_LINK_HEADING}\nhttps://claude.ai/oauth/authorize?SYNTHETIC"),
+            AUTH_CODE_PROMPT.to_owned(),
+            "Code not sent: paste the single line your browser shows".to_owned(),
+            "Code sent; finishing sign-in…".to_owned(),
+        ]);
+        assert!(!messages.iter().any(|message| message.contains("SYNTHETIC-sign-in-code")));
+        assert!(valid_auth_code(code) && !valid_auth_code("") && !valid_auth_code("a b") && !valid_auth_code("a\nb") && !valid_auth_code(&"x".repeat(2049)));
     }
 
     #[test]

@@ -44,6 +44,11 @@ pub struct Menu {
     /// Public sign-in link from the running login, copied only on request.
     auth_link: Option<String>,
     copy_request: Option<String>,
+    /// Claude's paste prompt is open: the masked code typed so far, and the
+    /// channel that hands a submitted code to the login worker.
+    code_prompt: bool,
+    code_input: String,
+    codes: Option<mpsc::Sender<String>>,
 }
 impl Menu {
     pub fn new(kind: &str) -> Self {
@@ -51,7 +56,7 @@ impl Menu {
             setup_direct: false, setup_details: false, setup_scroll: Cell::new(0),
             setup_row_start: Cell::new(0), docker_status: String::new(), editing: None, input: String::new(), scroll: 0, cancel: None, requested: false,
             engine: None, restart_ready: false, restart_complete: None, mesh: None, mesh_revision: 0, worker_thread: None, plugins_changed: false, secret: None, credentials_changed: Vec::new(),
-            auth_link: None, copy_request: None };
+            auth_link: None, copy_request: None, code_prompt: false, code_input: String::new(), codes: None };
         menu.prepare(); menu
     }
     pub fn docker_setup() -> Self {
@@ -93,6 +98,10 @@ impl Menu {
     #[cfg(test)]
     pub(super) fn attach_test_worker(&mut self) -> mpsc::Sender<(bool, String)> {
         let (sender, receiver) = mpsc::channel(); self.worker = Some(receiver); sender
+    }
+    #[cfg(test)]
+    pub(super) fn attach_test_codes(&mut self) -> mpsc::Receiver<String> {
+        let (sender, receiver) = mpsc::channel(); self.codes = Some(sender); receiver
     }
     /// The sign-in link the user asked to copy with C, taken once.
     pub fn take_copy_request(&mut self) -> Option<String> { self.copy_request.take() }
@@ -156,9 +165,11 @@ impl Menu {
             let results = worker.try_iter().collect::<Vec<_>>();
             for (done, message) in results {
                 if let Some(link) = crate::operations::auth_progress_link(&message) { self.auth_link = Some(link.to_owned()); }
+                if message == crate::operations::AUTH_CODE_PROMPT && !done { self.code_prompt = true; self.code_input.clear(); }
                 self.messages.push(message);
                 if done {
                     self.auth_link = None;
+                    self.code_prompt = false; self.code_input.clear(); self.codes = None;
                     self.plugins_changed |= matches!(self.kind.as_str(), "plugins" | "reload-plugins");
                     self.restart_ready = self.restart_complete.take().is_some_and(|flag| flag.load(Ordering::Acquire));
                     self.worker = None;
@@ -180,7 +191,10 @@ impl Menu {
     pub fn lines_with_scroll(&self, width: usize, height: usize) -> (Vec<String>, Option<(usize, usize, usize)>) {
         use unicode_width::UnicodeWidthChar;
         let width = width.max(1);
-        let mut lines = vec![if self.busy() && self.auth_link.is_some() {
+        let copy = if self.auth_link.is_some() && self.code_input.is_empty() { "C copy link · " } else { "" };
+        let mut lines = vec![if self.busy() && self.code_prompt {
+            format!("{} · {copy}Enter send code · Esc cancel", self.kind)
+        } else if self.busy() && self.auth_link.is_some() {
             format!("{} · C copy link · Esc cancel · PgUp/PgDn", self.kind)
         } else if self.busy() && matches!(self.kind.as_str(), "login" | "logout") {
             format!("{} · Esc cancel · PgUp/PgDn", self.kind)
@@ -205,10 +219,14 @@ impl Menu {
             }
             report.push(line);
         }
-        let room = height.saturating_sub(2).saturating_sub(lines.len());
+        // The code field stays on screen below the scrolling report.
+        let field = (self.busy() && self.code_prompt).then(|| format!("Code: {}", if self.code_input.is_empty() { "(paste here)".into() }
+            else { format!("{} ({} characters, hidden)", "•".repeat(self.code_input.chars().count().min(12)), self.code_input.chars().count()) }));
+        let room = height.saturating_sub(2).saturating_sub(lines.len()).saturating_sub(usize::from(field.is_some()));
         let end = report.len().saturating_sub(self.scroll.min(report.len().saturating_sub(room)));
         let start = end.saturating_sub(room);
         lines.extend(report[start..end].iter().cloned());
+        lines.extend(field);
         let scrollbar = (room > 0 && report.len() > room).then_some((report.len(), room, start));
         (lines, scrollbar)
     }
@@ -305,6 +323,12 @@ impl Menu {
     pub fn choice_at(&self, row: usize) -> bool { !self.busy() && !self.requested && self.editing.is_none() && if self.secret.is_some() { matches!(row, 2|3) } else { row > 0 && row <= self.rows.len() } }
     pub fn hover(&mut self, row: usize) { if self.choice_at(row) { self.selected = row - if self.secret.is_some() { 2 } else { 1 }; } }
     pub fn paste(&mut self, text: &str) -> bool {
+        if self.busy() && self.code_prompt {
+            let code = text.trim();
+            if crate::operations::valid_auth_code(code) && self.code_input.len() + code.len() <= 2048 { self.code_input.push_str(code); }
+            else { self.messages.push("Paste the single line your browser shows; spaces and line breaks are not part of the code".into()); }
+            return true;
+        }
         if self.editing.is_some() {
             let value = text.trim();
             if value.chars().any(unsafe_input_char) || self.input.len() + value.len() > 4096 {
@@ -389,9 +413,24 @@ impl Menu {
         }
         if key.code == KeyCode::PageUp { self.scroll = self.scroll.saturating_add(8); return; }
         if key.code == KeyCode::PageDown { self.scroll = self.scroll.saturating_sub(8); return; }
-        if matches!(key.code, KeyCode::Char('c' | 'C')) && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            && self.editing.is_none() {
+        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        // C copies the link until a code is being entered; then every
+        // printable key belongs to the code.
+        if matches!(key.code, KeyCode::Char('c' | 'C')) && plain && self.editing.is_none() && self.code_input.is_empty() {
             if let Some(link) = &self.auth_link { self.copy_request = Some(link.clone()); return; }
+        }
+        if self.busy() && self.code_prompt {
+            match key.code {
+                KeyCode::Char(c) if plain && c.is_ascii_graphic() && self.code_input.len() < 2048 => self.code_input.push(c),
+                KeyCode::Backspace => { self.code_input.pop(); }
+                KeyCode::Enter if crate::operations::valid_auth_code(&self.code_input) => {
+                    let code = std::mem::take(&mut self.code_input);
+                    if self.codes.as_ref().is_some_and(|codes| codes.send(code).is_ok()) { self.code_prompt = false; }
+                    else { self.messages.push("Sign-in is no longer waiting for a code".into()); }
+                }
+                _ => {}
+            }
+            return;
         }
         if self.busy() || self.requested { return; }
         if let Some(field) = self.editing {
@@ -473,8 +512,9 @@ impl Menu {
         if let Action::Auth(request) = action {
             let (sender, receiver) = mpsc::channel(); self.worker = Some(receiver);
             let cancel = Arc::new(AtomicBool::new(false)); self.cancel = Some(cancel.clone());
+            let (codes, code_receiver) = mpsc::channel(); self.codes = Some(codes);
             self.worker_thread = Some(std::thread::spawn(move || {
-                let result = crate::operations::auth_action_request(request, |message| { let _ = sender.send((false, message)); }, &cancel);
+                let result = crate::operations::auth_action_request_with_codes(request, |message| { let _ = sender.send((false, message)); }, &cancel, Some(&code_receiver));
                 let _ = sender.send((true, result.unwrap_or_else(|error| error.to_string())));
             })); return;
         }
@@ -651,6 +691,38 @@ mod tests {
         menu.key(key(KeyCode::Char('c')));
         assert_eq!(menu.take_copy_request(), None, "a finished login drops its link");
         assert!(!menu.lines(120)[0].contains("C copy link"));
+    }
+    #[test]
+    fn claude_code_prompt_takes_a_masked_code_and_hands_it_to_the_login() {
+        let url = "https://claude.ai/oauth/authorize?SYNTHETIC-opaque-request-id-for-tests-0000000";
+        let code = "cSYNTHETIC-code#state";
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut menu = Menu::new("login");
+        let progress = menu.attach_test_worker();
+        let codes = menu.attach_test_codes();
+        progress.send((false, format!("{}\n{url}", crate::operations::AUTH_LINK_HEADING))).unwrap();
+        progress.send((false, crate::operations::AUTH_CODE_PROMPT.into())).unwrap();
+        menu.poll();
+        let lines = menu.lines(120);
+        assert!(lines[0].contains("C copy link") && lines[0].contains("Enter send code"), "{lines:?}");
+        assert_eq!(lines.last().map(String::as_str), Some("Code: (paste here)"));
+        menu.key(key(KeyCode::Char('c')));
+        assert_eq!(menu.take_copy_request().as_deref(), Some(url), "an empty field leaves C as the copy key");
+        assert!(menu.paste(&format!("  {code}\n")));
+        assert!(!menu.lines(120)[0].contains("C copy link"));
+        menu.key(key(KeyCode::Char('c')));
+        assert_eq!(menu.take_copy_request(), None, "once a code is entered, C is part of it");
+        menu.key(key(KeyCode::Backspace));
+        assert!(!menu.lines(120).join("\n").contains("SYNTHETIC-code"), "the code is never shown");
+        assert!(menu.lines(120).last().unwrap().contains(&format!("({} characters, hidden)", code.len())));
+        assert!(codes.try_recv().is_err(), "nothing is sent before Enter");
+        menu.key(key(KeyCode::Enter));
+        assert_eq!(codes.try_recv().as_deref(), Ok(code));
+        assert!(!menu.lines(120).iter().any(|line| line.starts_with("Code:")), "the field closes once sent");
+        assert!(!menu.paste("second paste"), "a closed prompt does not swallow pastes");
+        progress.send((true, "Claude (Anthropic) login completed".into())).unwrap();
+        menu.poll();
+        assert!(!menu.busy());
     }
     #[test]
     fn closing_menu_cancels_private_auth_worker() {
