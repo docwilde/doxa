@@ -300,7 +300,10 @@ fn run(args: &[String]) -> io::Result<()> {
                 match args {
                     [_, action] if action == "status" => println!("{}", operations::auth_status(None)?),
                     [_, action, name] if action == "status" => println!("{}", operations::auth_status(Some(name))?),
-                    [_, action, name] if action == "login" || action == "logout" => println!("{}", operations::auth_action(name, action, |message| println!("{message}"))?),
+                    [_, action, name] if action == "login" || action == "logout" => {
+                        let request = operations::parse_auth_request(action, name)?.ok_or_else(|| invalid("choose a provider explicitly"))?;
+                        println!("{}", operations::auth_action_terminal(request)?);
+                    },
                     [_, action, name, option] if action == "login" && option == "--device-auth" => {
                         let request = operations::parse_auth_request(action, &format!("{name} {option}"))?.ok_or_else(|| invalid("choose a provider explicitly"))?;
                         println!("{}", operations::auth_action_request(request, |message| println!("{message}"), &std::sync::atomic::AtomicBool::new(false))?);

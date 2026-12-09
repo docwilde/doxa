@@ -840,6 +840,10 @@ impl App {
             }
             if let Some(menu) = &mut self.operations_menu {
                 menu.key(key);
+                if let Some(link) = menu.take_copy_request() {
+                    self.pending_clipboard_copy = Some(link);
+                    self.notice = "Sign-in link copy queued".into();
+                }
                 if menu.closed() {
                     self.retire_operations();
                     self.chip_info = None;

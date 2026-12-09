@@ -5,6 +5,14 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.93 — 2026-12-09
+
+**Claude sign-in over SSH and mosh**
+
+- Fix remote sign-in: Claude Code waits for the code its sign-in page shows, and DOXA never passed it on. **`/login`** now takes that code in a masked field; **`doxa auth login claude`** reads it from stdin.
+- Press **C** in a running **`/login`** to copy the sign-in link. The link stands alone on its own line in the popup and the CLI; it is not clickable inside the TUI.
+- Over SSH and mosh (**`SSH_CONNECTION`**, **`SSH_CLIENT`** or **`SSH_TTY`** set), every TUI copy goes through the terminal via OSC 52, not **`wl-copy`** or **`xclip`** on the remote host.
+
 ## 2.0.0-beta.92 — 2026-11-30
 
 **Claude sign-in**
