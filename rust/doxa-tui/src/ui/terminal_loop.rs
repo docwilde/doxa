@@ -653,6 +653,8 @@ fn run_loop_with_remote(
             let bytes = crate::clipboard::osc52(&text);
             app.notice = if out.write_all(&bytes).and_then(|_| out.flush()).is_err() {
                 "Clipboard copy failed · use terminal selection and Ctrl+Shift+C"
+            } else if crate::clipboard::remote_session() {
+                "Sent to your local clipboard via OSC52 · if nothing arrived, allow OSC52 in your terminal (tmux: set-clipboard on)"
             } else {
                 "Selection sent via OSC52 · if unsupported, install wl-clipboard/xclip or use terminal Ctrl+Shift+C"
             }.into();

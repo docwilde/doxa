@@ -41,13 +41,17 @@ pub struct Menu {
     plugins_changed: bool,
     secret: Option<Editor>,
     credentials_changed: Vec<Vendor>,
+    /// Public sign-in link from the running login, copied only on request.
+    auth_link: Option<String>,
+    copy_request: Option<String>,
 }
 impl Menu {
     pub fn new(kind: &str) -> Self {
         let mut menu = Self { kind: kind.into(), rows: Vec::new(), selected: 0, messages: Vec::new(), worker: None, closed: false, step: 0,
             setup_direct: false, setup_details: false, setup_scroll: Cell::new(0),
             setup_row_start: Cell::new(0), docker_status: String::new(), editing: None, input: String::new(), scroll: 0, cancel: None, requested: false,
-            engine: None, restart_ready: false, restart_complete: None, mesh: None, mesh_revision: 0, worker_thread: None, plugins_changed: false, secret: None, credentials_changed: Vec::new() };
+            engine: None, restart_ready: false, restart_complete: None, mesh: None, mesh_revision: 0, worker_thread: None, plugins_changed: false, secret: None, credentials_changed: Vec::new(),
+            auth_link: None, copy_request: None };
         menu.prepare(); menu
     }
     pub fn docker_setup() -> Self {
@@ -86,6 +90,12 @@ impl Menu {
     }
     pub fn take_plugins_changed(&mut self) -> bool { std::mem::take(&mut self.plugins_changed) }
     pub fn take_credentials_changed(&mut self) -> Vec<Vendor> { std::mem::take(&mut self.credentials_changed) }
+    #[cfg(test)]
+    pub(super) fn attach_test_worker(&mut self) -> mpsc::Sender<(bool, String)> {
+        let (sender, receiver) = mpsc::channel(); self.worker = Some(receiver); sender
+    }
+    /// The sign-in link the user asked to copy with C, taken once.
+    pub fn take_copy_request(&mut self) -> Option<String> { self.copy_request.take() }
     pub fn editing_credential(&self) -> bool { self.secret.is_some() }
     pub fn credential_token(&self) -> Option<u64> { self.secret.as_ref().map(|editor| editor.token) }
     pub fn take_restart(&mut self) -> bool { std::mem::take(&mut self.restart_ready) }
@@ -145,8 +155,10 @@ impl Menu {
         if let Some(worker) = &self.worker {
             let results = worker.try_iter().collect::<Vec<_>>();
             for (done, message) in results {
+                if let Some(link) = crate::operations::auth_progress_link(&message) { self.auth_link = Some(link.to_owned()); }
                 self.messages.push(message);
                 if done {
+                    self.auth_link = None;
                     self.plugins_changed |= matches!(self.kind.as_str(), "plugins" | "reload-plugins");
                     self.restart_ready = self.restart_complete.take().is_some_and(|flag| flag.load(Ordering::Acquire));
                     self.worker = None;
@@ -168,7 +180,9 @@ impl Menu {
     pub fn lines_with_scroll(&self, width: usize, height: usize) -> (Vec<String>, Option<(usize, usize, usize)>) {
         use unicode_width::UnicodeWidthChar;
         let width = width.max(1);
-        let mut lines = vec![if self.busy() && matches!(self.kind.as_str(), "login" | "logout") {
+        let mut lines = vec![if self.busy() && self.auth_link.is_some() {
+            format!("{} · C copy link · Esc cancel · PgUp/PgDn", self.kind)
+        } else if self.busy() && matches!(self.kind.as_str(), "login" | "logout") {
             format!("{} · Esc cancel · PgUp/PgDn", self.kind)
         } else { format!("{} · Enter · Esc · PgUp/PgDn", self.kind) }];
         if self.busy() { lines.push("Operation running…".into()); }
@@ -375,6 +389,10 @@ impl Menu {
         }
         if key.code == KeyCode::PageUp { self.scroll = self.scroll.saturating_add(8); return; }
         if key.code == KeyCode::PageDown { self.scroll = self.scroll.saturating_sub(8); return; }
+        if matches!(key.code, KeyCode::Char('c' | 'C')) && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && self.editing.is_none() {
+            if let Some(link) = &self.auth_link { self.copy_request = Some(link.clone()); return; }
+        }
         if self.busy() || self.requested { return; }
         if let Some(field) = self.editing {
             match key.code {
@@ -606,6 +624,33 @@ mod tests {
         let latest = menu.lines(80);
         menu.key(KeyEvent::new(KeyCode::PageUp, crossterm::event::KeyModifiers::NONE));
         assert_ne!(menu.lines(80), latest);
+    }
+    #[test]
+    fn running_login_copies_its_exact_sign_in_link_on_c_only() {
+        let url = "https://claude.ai/oauth/authorize?SYNTHETIC-opaque-request-id-for-tests-0000000";
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut menu = Menu::new("login");
+        let (sender, receiver) = mpsc::channel(); menu.worker = Some(receiver);
+        menu.key(key(KeyCode::Char('c')));
+        assert_eq!(menu.take_copy_request(), None, "no link yet");
+        sender.send((false, format!("{}\n{url}", crate::operations::AUTH_LINK_HEADING))).unwrap();
+        menu.poll();
+        let lines = menu.lines(120);
+        assert!(lines[0].contains("C copy link"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == url), "link stands alone on its own row: {lines:?}");
+        menu.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(menu.take_copy_request(), None, "Ctrl+C is not the copy key");
+        menu.key(key(KeyCode::Char('c')));
+        assert_eq!(menu.take_copy_request().as_deref(), Some(url));
+        assert_eq!(menu.take_copy_request(), None, "a request is taken once");
+        menu.key(key(KeyCode::Char('C')));
+        assert_eq!(menu.take_copy_request().as_deref(), Some(url));
+        sender.send((true, "Claude (Anthropic) login completed".into())).unwrap();
+        menu.poll();
+        assert!(!menu.busy());
+        menu.key(key(KeyCode::Char('c')));
+        assert_eq!(menu.take_copy_request(), None, "a finished login drops its link");
+        assert!(!menu.lines(120)[0].contains("C copy link"));
     }
     #[test]
     fn closing_menu_cancels_private_auth_worker() {

@@ -248,6 +248,16 @@ impl AuthProgress {
     }
 }
 
+/// The sign-in link stands alone on the line after this heading, so a
+/// terminal can recognise it and the TUI can copy it with one key.
+pub const AUTH_LINK_HEADING: &str = "Open this link in your browser:";
+
+/// The public sign-in link carried by a progress message, if it has one.
+pub fn auth_progress_link(message: &str) -> Option<&str> {
+    let (heading, link) = message.split_once('\n')?;
+    (heading == AUTH_LINK_HEADING && link.starts_with("https://") && !link.contains(char::is_whitespace)).then_some(link)
+}
+
 fn public_auth_progress(line: &str) -> Option<String> {
     let clean = strip_auth_ansi(line)?; let line = clean.as_str();
     for word in line.split_whitespace() {
@@ -257,7 +267,7 @@ fn public_auth_progress(line: &str) -> Option<String> {
         if !["auth.openai.com", "chatgpt.com", "claude.ai", "console.anthropic.com", "platform.openai.com"].contains(&host) { continue; }
         let lower = url.to_ascii_lowercase();
         if url.chars().any(char::is_control) || lower.contains("token") || lower.contains("api_key") || lower.contains("code=") || secret_auth_parameter(url) { continue; }
-        return Some(format!("Open in your browser: {url}"));
+        return Some(format!("{AUTH_LINK_HEADING}\n{url}"));
     }
     let lower = line.to_ascii_lowercase();
     if ["device code", "verification code", "one-time code"].iter().any(|key| lower.contains(key)) {
@@ -668,7 +678,7 @@ mod tests {
     #[test]
     fn codex_official_device_prompt_reveals_only_public_url_and_labeled_next_code() {
         let mut report = AuthProgress::default();
-        assert_eq!(report.line("   \u{1b}[34mhttps://auth.openai.com/codex/device\u{1b}[0m"), Some("Open in your browser: https://auth.openai.com/codex/device".into()));
+        assert_eq!(report.line("   \u{1b}[34mhttps://auth.openai.com/codex/device\u{1b}[0m"), Some("Open this link in your browser:\nhttps://auth.openai.com/codex/device".into()));
         assert_eq!(report.line("2. Enter this one-time code \u{1b}[90m(expires in 15 minutes)\u{1b}[0m"), None);
         assert_eq!(report.line(""), None);
         assert_eq!(report.line("   \u{1b}[34mABCD-EFGH\u{1b}[0m"), Some("Device code: ABCD-EFGH".into()));
@@ -684,9 +694,25 @@ mod tests {
         assert_eq!(public_auth_progress("https://auth.openai.com/login?client_secret=PRIVATE"), None);
         assert_eq!(public_auth_progress("https://auth.openai.com/login?%63lient_secret=PRIVATE"), None);
         assert_eq!(public_auth_progress("https://auth.openai.com/login?password=PRIVATE"), None);
-        assert_eq!(public_auth_progress("https://auth.openai.com/login?state=public"), Some("Open in your browser: https://auth.openai.com/login?state=public".into()));
-        assert_eq!(public_auth_progress("https://claude.ai/login?redirect_uri=http%3A%2F%2Flocalhost&scope=user%3Ainference"), Some("Open in your browser: https://claude.ai/login?redirect_uri=http%3A%2F%2Flocalhost&scope=user%3Ainference".into()));
+        assert_eq!(public_auth_progress("https://auth.openai.com/login?state=public"), Some("Open this link in your browser:\nhttps://auth.openai.com/login?state=public".into()));
+        assert_eq!(public_auth_progress("https://claude.ai/login?redirect_uri=http%3A%2F%2Flocalhost&scope=user%3Ainference"), Some("Open this link in your browser:\nhttps://claude.ai/login?redirect_uri=http%3A%2F%2Flocalhost&scope=user%3Ainference".into()));
         assert_eq!(public_auth_progress("Device code: ABCD-EFGH"), Some("Device code: ABCD-EFGH".into()));
+    }
+
+    #[test]
+    fn claude_cli_hyperlinked_sign_in_line_yields_a_bare_copyable_link() {
+        // Claude Code 2.1.340 wraps the manual sign-in URL in an OSC 8
+        // hyperlink and a colour, then waits at a paste prompt.
+        let url = "https://claude.ai/oauth/authorize?SYNTHETIC-opaque-request-id-for-tests-0000000";
+        let line = format!("\u{1b}]8;;{url}\u{7}\u{1b}[94m{url}\u{1b}[39m\u{1b}]8;;\u{7}");
+        let mut report = AuthProgress::default();
+        assert_eq!(report.line("If the browser didn't open, visit:"), None);
+        let message = report.line(&line).unwrap();
+        assert_eq!(message, format!("{AUTH_LINK_HEADING}\n{url}"));
+        assert_eq!(auth_progress_link(&message), Some(url));
+        assert_eq!(report.line("Paste code here if prompted > "), None);
+        assert_eq!(auth_progress_link("Device code: ABCD-EFGH"), None);
+        assert_eq!(auth_progress_link(&format!("{AUTH_LINK_HEADING}\nhttps://claude.ai/a b")), None);
     }
 
     #[test]
@@ -696,7 +722,7 @@ mod tests {
         fs::write(&path, "printf 'secret credential\\nhttps://claude.ai/login\\n'\nsleep 0.1\n").unwrap();
         let mut messages = Vec::new();
         run_auth(Path::new("/bin/sh"), &[path.to_str().unwrap()], Duration::from_secs(2), &mut |s| messages.push(s)).unwrap();
-        assert_eq!(messages, vec!["Open in your browser: https://claude.ai/login"]);
+        assert_eq!(messages, vec!["Open this link in your browser:\nhttps://claude.ai/login"]);
         fs::write(&path, "sleep 5\n").unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(true);
         assert_eq!(run_auth_cancellable(Command::new("/bin/sh").arg(&path), Duration::from_secs(30), &mut |_| {}, &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);

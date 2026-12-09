@@ -45,7 +45,13 @@ fn helper_path(name:&str)->Option<PathBuf>{
     let system=Path::new("/usr/bin").join(name);if system.is_file(){return Some(system);}
     std::env::var_os("HOME").map(PathBuf::from).map(|home|home.join(".local/bin").join(name)).filter(|path|path.is_file())
 }
+/// Over SSH or mosh a desktop helper would fill the remote host's clipboard,
+/// not the user's. Those sessions copy through the terminal (OSC52) instead.
+pub fn remote_session()->bool {
+    ["SSH_CONNECTION","SSH_CLIENT","SSH_TTY"].iter().any(|name|std::env::var_os(name).is_some_and(|value|!value.is_empty()))
+}
 fn writer_command()->io::Result<Command> {
+    if remote_session(){return Err(io::Error::new(io::ErrorKind::Unsupported,"remote session copies through the terminal"));}
     let candidates:[(&str,&[&str],bool);3]=[("wl-copy",&["--type","text/plain;charset=utf-8"],std::env::var_os("WAYLAND_DISPLAY").is_some()),("xclip",&["-selection","clipboard","-in"],std::env::var_os("DISPLAY").is_some()),("pbcopy",&[],cfg!(target_os="macos"))];
     for(name,args,usable)in candidates{if let Some(path)=usable.then(||helper_path(name)).flatten(){let mut command=Command::new(path);command.args(args);return Ok(command);}}
     Err(io::Error::new(io::ErrorKind::NotFound,"desktop clipboard helper unavailable"))

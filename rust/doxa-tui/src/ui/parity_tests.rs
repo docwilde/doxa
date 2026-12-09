@@ -331,6 +331,31 @@ use super::*;
         assert!(app.operations_menu.is_none());
     }
     #[test]
+    fn running_login_link_is_painted_whole_and_c_queues_it_for_the_clipboard() {
+        let url = "https://claude.ai/oauth/authorize?SYNTHETIC-opaque-request-id-for-tests-0000000";
+        let mut app = App::default();
+        app.size = Rect::new(0, 0, 100, 28);
+        app.groups[0].tabs = vec!["s".into()];
+        app.input = "/login".into();
+        app.submit_local_command();
+        let menu = app.operations_menu.as_mut().unwrap();
+        let sender = menu.attach_test_worker();
+        sender.send((false, format!("{}\n{url}", crate::operations::AUTH_LINK_HEADING))).unwrap();
+        menu.poll();
+        // Beside the session list the popup is narrower than the link, so it
+        // wraps. It must still appear in full, and C must copy it intact.
+        let screen = paint(&app);
+        let rows = screen.chars().collect::<Vec<_>>().chunks(100).map(|row| row.iter().collect::<String>()).collect::<Vec<_>>();
+        let start = rows.iter().position(|row| row.contains("https://claude.ai/")).expect("link row");
+        let painted = rows[start..].iter().take(2).map(|row| row.split('│').filter(|cell| !cell.is_empty()).nth(1).unwrap_or("").trim()).collect::<String>();
+        assert_eq!(painted, url, "link painted in full:\n{}", rows.join("\n"));
+        assert!(screen.contains("C copy link"), "{screen}");
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.pending_clipboard_copy.as_deref(), Some(url));
+        assert!(app.operations_menu.is_some(), "copying keeps the login running");
+        assert!(app.input.is_empty(), "the key did not leak into the prompt");
+    }
+    #[test]
     fn free_text_uses_stable_question_id_and_preserves_session_draft() {
         let mut app = App::default();
         app.groups[0].tabs = vec!["s".into()];
