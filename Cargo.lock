@@ -889,7 +889,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1593,8 +1593,8 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "lore-core"
-version = "0.62.36"
-source = "git+https://github.com/docwilde/LORE?rev=3c26acd111451f52f936cc0caa357e35126b2e8e#3c26acd111451f52f936cc0caa357e35126b2e8e"
+version = "0.62.37"
+source = "git+https://github.com/docwilde/LORE?rev=1811bb1822f31c6a3e1ea969eda8e1f718d13d0c#1811bb1822f31c6a3e1ea969eda8e1f718d13d0c"
 dependencies = [
  "doxa-codegraph 2.0.0-beta.90",
  "fancy-regex",
@@ -1940,7 +1940,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2209,7 +2209,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2589,7 +2589,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
