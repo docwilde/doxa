@@ -885,7 +885,10 @@ fn done(reason: &str) -> Value {
     json!({"type":"turn_done","data":{"error":reason,"is_error":true}})
 }
 fn provider_error(frame: &Value, shared: &Shared) -> Option<String> {
-    let api_error = frame["isApiErrorMessage"] == true;
+    // Claude Code can mark a failed answer with `error` alone. Its text is the
+    // only part that says what went wrong, so it counts with or without the flag.
+    let api_error = frame["isApiErrorMessage"] == true
+        || (frame["type"] == "assistant" && !frame["error"].is_null());
     let error_frame = frame["type"] == "error";
     let failed_result = frame["type"] == "result" && frame["is_error"] == true;
     if !api_error && !error_frame && !failed_result && frame["error"].is_null() {
@@ -972,6 +975,7 @@ fn provider_error(frame: &Value, shared: &Shared) -> Option<String> {
         ]
         .iter()
         .any(|s| lower.contains(s));
+    let context_full = lower.contains("prompt is too long");
     let clean = match shared.scrub(&raw) {
         Ok(clean) => clean,
         Err(_) => return Some("Claude provider error; canonical diagnostic scrub failed".into()),
@@ -990,6 +994,8 @@ fn provider_error(frame: &Value, shared: &Shared) -> Option<String> {
     }
     Some(if auth {
         format!("Claude authentication expired or was rejected. Open /setup and log in to Claude, or run `doxa auth login claude`, then retry. {clean}")
+    } else if context_full {
+        format!("This session's context is full, so Claude did not answer. Run /compact, or start a new session if that is refused. {clean}")
     } else {
         format!("Claude provider error: {clean}")
     })
@@ -2807,6 +2813,12 @@ for line in sys.stdin:
         let message = provider_error(&json!({"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"API error sk-"},{"type":"text","text":"abcdefghijklmnopqrstuvwxyz123456"}]}}), shared).unwrap();
         assert!(message.contains("[REDACTED:api-key]"));
         assert!(!message.contains("abcdefgh"));
+        // The frame Claude Code 2.1.346 sends for a full context: no flag, only `error`.
+        let message = provider_error(&json!({"type":"assistant","error":"invalid_request","message":{"content":[{"type":"text","text":"Prompt is too long"}]}}), shared).unwrap();
+        assert!(message.starts_with("This session's context is full"), "{message}");
+        assert!(message.contains("/compact") && message.ends_with("invalid_request Prompt is too long"), "{message}");
+        let message = provider_error(&json!({"type":"assistant","error":"invalid_request","message":{"content":[{"type":"text","text":"Another refusal"}]}}), shared).unwrap();
+        assert_eq!(message, "Claude provider error: invalid_request Another refusal");
         let message = provider_error(&json!({"type":"error","error":{"type":"authentication_error","message":"Token was rejected"}}), shared).unwrap();
         assert!(message.contains("doxa auth login claude"));
         let message = provider_error(

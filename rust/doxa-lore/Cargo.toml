@@ -1,12 +1,12 @@
 [package]
 name = "doxa-lore"
-version = "2.0.0-beta.98"
+version = "2.0.0-beta.99"
 edition = "2021"
 publish = false
 license = "AGPL-3.0-only"
 
 [dependencies]
-lore-core = { git = "https://github.com/docwilde/LORE", rev = "ea1bdba78a0f4105fb17e67570d07af4a9970125" }
+lore-core = { git = "https://github.com/docwilde/LORE", rev = "c5efcf2a53d3cfadce5d9f0cac198305c3b1fc65" }
 doxa-codegraph = { path = "../doxa-codegraph" }
 doxa-state = { path = "../doxa-state" }
 doxa-vendors = { path = "../doxa-vendors" }
