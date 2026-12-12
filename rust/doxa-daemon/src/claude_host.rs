@@ -158,6 +158,19 @@ impl Shared {
                 "Claude checkpoint write failed".into()
             })
     }
+    /// No turn is running and all its records are saved. A session that was
+    /// never prompted has nothing to mark.
+    fn checkpoint_finished(&self) -> bool {
+        !self.failed.load(Ordering::Acquire)
+            && (!self.store.transcript_path().exists() || self.checkpoint(false).is_ok())
+    }
+    /// Save a changed setting, and leave as it is whether a turn is running.
+    /// Before the first prompt there is nothing to resume; that prompt saves it.
+    fn checkpoint_setting(&self) -> Result<(), String> {
+        if !self.store.transcript_path().exists() { return Ok(()); }
+        let saved = self.store.read_thread().map_err(|_| "Claude checkpoint unavailable")?;
+        self.checkpoint(saved.is_none_or(|saved| saved["turn_incomplete"] != false))
+    }
     fn review(&self, older: bool) -> bool {
         if !self.enabled || self.failed.load(Ordering::Acquire) || doxa_lore::review_disabled().unwrap_or(true) {
             return false;
@@ -396,9 +409,11 @@ impl ClaudeHost {
                 || old["lore_enabled"] != enabled
                 || old["spawn_depth"] != depth
                 || old["parent_session_id"].as_str() != parent
-                || old["turn_incomplete"] != false
             {
-                return Err("Claude resume identity or durable transcript boundary changed; restore refused".into());
+                return Err("Claude resume identity changed; restore refused".into());
+            }
+            if old["turn_incomplete"] != false {
+                return Err("The last turn of this Claude session was cut off before it was saved; restore refused".into());
             }
             store
                 .verify_thread_checkpoint(&old)
@@ -1088,22 +1103,25 @@ struct DurableText {
     text: String,
 }
 impl DurableTurn {
-    fn stage(&mut self, record: Value, shared: &Shared) -> Result<(), String> {
+    /// True when the transcript has grown.
+    fn stage(&mut self, record: Value, shared: &Shared) -> Result<bool, String> {
         let bytes = serde_json::to_vec(&record)
             .map_err(|_| "Invalid Claude durable record")?
             .len();
         if bytes > 1024 * 1024 {
             return Err("Claude durable record exceeded bound".into());
         }
-        if self.bytes.saturating_add(bytes) > 256 * 1024 {
+        let full = !self.records.is_empty() && self.bytes.saturating_add(bytes) > 256 * 1024;
+        if full {
             self.flush(shared, false)?;
         }
         self.bytes += bytes;
         self.records.push(record);
-        if self.bytes > 256 * 1024 {
+        let large = self.bytes > 256 * 1024;
+        if large {
             self.flush(shared, false)?;
         }
-        Ok(())
+        Ok(full || large)
     }
     fn flush(&mut self, shared: &Shared, terminal: bool) -> Result<(), String> {
         let mut records = std::mem::take(&mut self.records);
@@ -1356,22 +1374,52 @@ fn now_ms() -> u64 {
 /// Save records that arrived after the last turn, such as a background agent's
 /// messages, before the next turn resets the transcript framing.
 fn save_between_turns(durable: &mut DurableTurn, shared: &Shared) {
-    if !durable.records.is_empty() && durable.flush(shared, true).is_err() {
+    if durable.records.is_empty() {
+        *durable = DurableTurn::default();
+    } else {
+        save_all(durable, shared);
+    }
+}
+/// Save everything Claude sent and mark the session as complete. The last turn
+/// may have failed or been cut off: nothing more of it will come, so the
+/// session can be opened again.
+fn save_all(durable: &mut DurableTurn, shared: &Shared) {
+    if durable.flush(shared, true).is_err() {
         shared.fail("Claude durable transcript could not be finalized safely");
     }
     *durable = DurableTurn::default();
+    shared.checkpoint_finished();
+}
+/// Claude reports what its process has spent so far, not what one turn cost.
+/// The sum starts over when DOXA opens the session again: DOXA kills the CLI,
+/// and only a CLI that ends by itself keeps its sum for the next one.
+#[derive(Default)]
+struct CostMeter {
+    total: f64,
+    /// Turns Claude started itself since the last prompted turn.
+    background: f64,
+}
+impl CostMeter {
+    fn turn(&mut self, total: &Value) -> Option<f64> {
+        let total = total.as_f64().filter(|total| total.is_finite() && *total >= 0.0)?;
+        let cost = if total < self.total { total } else { total - self.total };
+        self.total = total;
+        Some(cost)
+    }
 }
 fn broker(cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch: Option<ClaudeLaunch>) {
     let mut tasks = TaskBook::default();
-    run_broker(cli, commands, &shared, launch, &mut tasks);
+    let mut durable = DurableTurn::default();
+    run_broker(cli, commands, &shared, launch, &mut tasks, &mut durable);
+    save_all(&mut durable, &shared);
     // The CLI has exited and its tasks with it.
     shared.provider_turn.store(false, Ordering::Release);
     if tasks.clear() != Change::None { shared.publish_tasks(&tasks); }
 }
-fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, launch: Option<ClaudeLaunch>, tasks: &mut TaskBook) {
+fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, launch: Option<ClaudeLaunch>, tasks: &mut TaskBook, durable: &mut DurableTurn) {
     let mut streams: Vec<StreamOutput> = Vec::new();
     let mut reasoning_progress = ReasoningProgress::default();
-    let mut durable = DurableTurn::default();
+    let mut costs = CostMeter::default();
     let mut operations: HashMap<String, Operation> = HashMap::new();
     let mut inputs: HashMap<String, PendingInput> = HashMap::new();
     let mut mcp_in_flight = HashSet::new();
@@ -1415,7 +1463,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                     shared.active.store(true, Ordering::Release);
                     streams.clear();
                     reasoning_progress = ReasoningProgress::default();
-                    save_between_turns(&mut durable, shared);
+                    save_between_turns(durable, shared);
                     events = Some(sink);
                     overflow = false;
                     provider_failure = None;
@@ -1478,6 +1526,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                                 return Err("Claude isolation restart changed model or effort".into());
                             }
                             cli = fresh;
+                            costs.total = 0.0;
                             prompted = false;
                             task_change = task_change.max(tasks.clear());
                             Ok(json!({"reset":true}))
@@ -1597,6 +1646,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
         }
         if turn_deadline.is_some_and(|deadline| now >= deadline) {
             cli.terminate();
+            save_all(durable, shared);
             send_event(
                 &events,
                 done(
@@ -1617,6 +1667,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
             Ok(v) => v,
             Err(Error::Timeout) => continue,
             Err(_) => {
+                save_all(durable, shared);
                 send_event(
                     &events,
                     done(
@@ -1630,6 +1681,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
         };
         if let Some(session) = frame["session_id"].as_str() {
             if session != *shared.provider_session.lock().unwrap() {
+                shared.fail("Claude provider session identity changed; turn terminated");
                 send_event(
                     &events,
                     done("Claude provider session identity changed; turn terminated"),
@@ -1674,7 +1726,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
             turn_announced = false;
             streams.clear();
             reasoning_progress = ReasoningProgress::default();
-            save_between_turns(&mut durable, shared);
+            save_between_turns(durable, shared);
             overflow = false;
             provider_failure = None;
             observed_model = None;
@@ -1804,6 +1856,8 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                             Err("Claude permission mode was not verified".into())
                         } else {
                             let previous = std::mem::replace(&mut shared.selection.lock().unwrap().2, mode.into());
+                            // A reopened session starts in the saved mode.
+                            let saved = shared.checkpoint_setting();
                             let mut resumed = true;
                             if mode == "auto" && previous != "auto" {
                                 let stale = inputs.iter().filter_map(|(id, pending)| match pending {
@@ -1832,7 +1886,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                                 }
                             }
                             if resumed {
-                                Ok(json!({"mode":mode}))
+                                saved.map(|()| json!({"mode":mode}))
                             } else {
                                 shared.fail("Claude mode changed but pending permission requests could not be resumed");
                                 Err("Claude mode changed but pending permission requests could not be resumed".into())
@@ -1922,7 +1976,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                     }
                     Some("hook_callback") => {
                         if request["callback_id"] == "doxa_pre_compact"
-                            && durable.flush(&shared, false).is_err()
+                            && durable.flush(shared, false).is_err()
                         {
                             shared.fail("Canonical Claude durable transcript framing failed");
                             let _ = cli.respond(&id, Ok(json!({"decision":"block","reason":"Canonical durable transcript framing failed"})));
@@ -2070,7 +2124,13 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                             !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
                         });
                     }
-                    if durable.stage(json!({"type":kind,"message":message,"parent_tool_use_id":frame["parent_tool_use_id"],"sessionId":shared.session,"cwd":shared.cwd,"timestamp":crate::iso_now()}), &shared).is_err(){shared.fail("Claude durable transcript could not be staged safely"); let _=cli.control(json!({"subtype":"interrupt"})); turn_deadline=Some(Instant::now()+Duration::from_secs(5));}
+                    match durable.stage(json!({"type":kind,"message":message,"parent_tool_use_id":frame["parent_tool_use_id"],"sessionId":shared.session,"cwd":shared.cwd,"timestamp":crate::iso_now()}), shared) {
+                        // After a turn the saved size has to follow the transcript.
+                        Ok(true) if terminal_context.is_some()
+                            || events.is_none() && !shared.provider_turn.load(Ordering::Acquire) => { shared.checkpoint_finished(); }
+                        Ok(_) => {}
+                        Err(_) => {shared.fail("Claude durable transcript could not be staged safely"); let _=cli.control(json!({"subtype":"interrupt"})); turn_deadline=Some(Instant::now()+Duration::from_secs(5));}
+                    }
                     for block in frame["message"]["content"].as_array().into_iter().flatten() {
                         let event = match block["type"].as_str() {
                             Some("tool_use") => Some(
@@ -2097,7 +2157,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
             }
             Some("result") => {
                 task_change = task_change.max(tasks.turn_ended(now_ms()));
-                if durable.flush(&shared, true).is_err() {
+                if durable.flush(shared, true).is_err() {
                     shared.fail("Claude durable transcript could not be finalized safely");
                 }
                 if !flush_streams(&mut streams, &shared, &events, false) {
@@ -2116,9 +2176,12 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                         json!({"type":"needs_input_resolved","data":{"id":id}}),
                     );
                 }
-                if !error && shared.checkpoint(false).is_err() {
-                    error = true;
-                }
+                // A turn that failed or was interrupted is over as well, and
+                // its records are saved.
+                error |= !shared.checkpoint_finished();
+                let cost = costs.turn(&frame["total_cost_usd"]);
+                let prompted_turn = events.is_some() && !shared.provider_turn.load(Ordering::Acquire);
+                if !prompted_turn { costs.background += cost.unwrap_or(0.0); }
                 let usage = &frame["usage"];
                 let reason = if let Some(reason) = shared.failure_reason() {
                     Some(reason)
@@ -2131,13 +2194,17 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                 } else {
                     None
                 };
-                let data = json!({"ctx_percentage":null,"ctx_tokens":null,"ctx_max_tokens":null,"input_tokens":usage["input_tokens"],"output_tokens":usage["output_tokens"],"cache_read_input_tokens":usage["cache_read_input_tokens"],"cache_creation_input_tokens":usage["cache_creation_input_tokens"],"cost_usd":frame["total_cost_usd"],"is_error":error||shared.failed.load(Ordering::Acquire),"num_turns":frame["num_turns"],"error":reason});
+                let data = json!({"ctx_percentage":null,"ctx_tokens":null,"ctx_max_tokens":null,"input_tokens":usage["input_tokens"],"output_tokens":usage["output_tokens"],"cache_read_input_tokens":usage["cache_read_input_tokens"],"cache_creation_input_tokens":usage["cache_creation_input_tokens"],"cost_usd":cost,"is_error":error||shared.failed.load(Ordering::Acquire),"num_turns":frame["num_turns"],"error":reason});
                 let mut data = data;
                 data["model"] = json!(observed_model.as_ref().filter(|_|model_consistent));
                 data["model_consistent"] = json!(model_consistent && observed_model.is_some());
                 data["usage_complete"] = json!(usage["input_tokens"].as_u64().is_some() && usage["output_tokens"].as_u64().is_some()
                     && usage["cache_read_input_tokens"].as_u64().is_some() && usage["cache_creation_input_tokens"].as_u64().is_some());
                 data["usage_scope"] = json!("turn");
+                if prompted_turn {
+                    // A spend limit sees only the turns it admitted itself.
+                    data["background_cost_usd"] = json!(std::mem::take(&mut costs.background));
+                }
                 match cli.control(json!({"subtype":"get_context_usage","detail":"summary"})) {
                     Ok(id) => {
                         terminal_context =
@@ -2799,6 +2866,77 @@ for line in sys.stdin:
         assert!(error.contains("[REDACTED:"));
         assert!(!error.contains("abcdefghijkl"));
         assert!(!error.contains("private task"));
+        assert_resumable(&host);
+        assert!(host.shutdown());
+    }
+    fn assert_resumable(host: &ClaudeHost) {
+        let saved = host.shared.store.read_thread().unwrap().unwrap();
+        assert_eq!(saved["turn_incomplete"], false);
+        host.shared.store.verify_thread_checkpoint(&saved).unwrap();
+    }
+    fn transcript(host: &ClaudeHost) -> String {
+        fs::read_to_string(host.shared.store.transcript_path()).unwrap()
+    }
+    #[test]
+    fn rows_a_background_agent_sends_after_the_turn_are_saved() {
+        // 60 rows of 8 KB pass the size at which rows are written early.
+        let body = r#"if row['type']=='user':
+  emit({'type':'result','session_id':'$SESSION','is_error':False})
+  for index in range(60):
+   emit({'type':'assistant','session_id':'$SESSION','parent_tool_use_id':'agent','message':{'role':'assistant','content':[{'type':'text','text':'late row %d. '%index+'word '*1600}]}})
+  open(os.path.join(os.path.dirname(__file__),'sent'),'w').close()
+"#.replace("$SESSION", SESSION);
+        let (dir, host) = fixture(&body);
+        let mut events = Vec::new();
+        host.prompt("task", &mut |event| events.push(event));
+        assert_eq!(events.last().unwrap()["data"]["is_error"], false);
+        wait_until("the late rows", || dir.path().join("sent").exists());
+        wait_until("an early write", || transcript(&host).contains("late row 20. "));
+        wait_until("a matching checkpoint", || host.shared.store.read_thread().unwrap()
+            .is_some_and(|saved| host.shared.store.verify_thread_checkpoint(&saved).is_ok()));
+        assert!(host.shutdown());
+        let saved = transcript(&host);
+        for index in 0..60 { assert!(saved.contains(&format!("late row {index}. ")), "row {index}"); }
+        assert_resumable(&host);
+    }
+    #[test]
+    fn an_answer_is_saved_when_claude_exits_without_a_result() {
+        let body = r#"if row['type']=='user':
+  emit({'type':'assistant','session_id':'$SESSION','message':{'role':'assistant','content':[{'type':'text','text':'half an answer. '}]}})
+  sys.exit(1)
+"#.replace("$SESSION", SESSION);
+        let (_dir, host) = fixture(&body);
+        let mut events = Vec::new();
+        host.prompt("task", &mut |event| events.push(event));
+        assert_eq!(events.last().unwrap()["data"]["is_error"], true);
+        assert!(transcript(&host).contains("half an answer. "));
+        assert_resumable(&host);
+        host.shutdown();
+    }
+    #[test]
+    fn a_turn_costs_what_claude_spent_since_the_last_one() {
+        let mut meter = CostMeter::default();
+        let close = |cost: Option<f64>, expected: f64| assert!((cost.unwrap() - expected).abs() < 1e-9, "{cost:?}");
+        close(meter.turn(&json!(0.25)), 0.25);
+        close(meter.turn(&json!(0.4)), 0.15);
+        assert!(meter.turn(&Value::Null).is_none());
+        close(meter.turn(&json!(0.5)), 0.1);
+        // A sum that shrinks belongs to a new process.
+        close(meter.turn(&json!(0.1)), 0.1);
+
+        let body = r#"if row['type']=='user':
+  spent=globals().get('spent',0)+.25
+  emit({'type':'result','session_id':'$SESSION','is_error':False,'total_cost_usd':spent})
+"#.replace("$SESSION", SESSION);
+        let (_dir, host) = fixture(&body);
+        let limited = crate::budget_host::BudgetHost::new(host.clone(), 1.0);
+        let mut events = Vec::new();
+        for _ in 0..5 { limited.prompt("task", &mut |event| events.push(event)); }
+        let done = events.iter().filter(|event| event["type"] == "turn_done").collect::<Vec<_>>();
+        assert_eq!(done.len(), 4, "four turns of $0.25 fit into $1: {events:?}");
+        assert!(done.iter().all(|event| event["data"]["cost_usd"] == 0.25), "{done:?}");
+        assert_eq!(events.last().unwrap()["type"], "turn_refused");
+        assert_eq!(events.last().unwrap()["data"]["spent_usd"], 1.0);
         assert!(host.shutdown());
     }
     #[test]
