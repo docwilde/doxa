@@ -1,7 +1,7 @@
 //! Native Claude Code host: one CLI owner, immediate stream events, exact control replies.
 use doxa_claude::{Cli, CliOptions, Error};
 use doxa_lore::{stream::StreamScrubber, LoreClient};
-use crate::background_tasks::{command_output, valid_id, Change, TaskBook};
+use crate::background_tasks::{valid_id, Change, TaskBook};
 use doxa_runtime::{Host, PeerToolHandler, PeerTurnOrigin, ProviderEvent, ProviderEventHandler};
 use doxa_transcript::TranscriptStore;
 use serde_json::{json, Value};
@@ -1898,11 +1898,8 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                     }
                     "interrupt" => Ok(json!({})),
                     "stop_task" => Ok(json!({"task_id":op.params["task_id"]})),
-                    "task_output" => command_output(value, op.params["after"].as_u64().unwrap_or(0), &|text| shared.scrub_for_view(text))
-                        .map(|mut reply| {
-                            reply["running"] = json!(tasks.state(op.params["task_id"].as_str().unwrap_or("")) == Some(true));
-                            reply
-                        }),
+                    "task_output" => tasks.command_output(op.params["task_id"].as_str().unwrap_or(""), value,
+                        op.params["after"].as_u64().unwrap_or(0), &|text| shared.scrub_for_view(text)),
                     "context_detail" => context_detail(value, &shared),
                     _ => Err("Unsupported Claude reply".into()),
                 };
@@ -2731,7 +2728,7 @@ for line in sys.stdin:
         host.prompt("first", &mut |_| {});
         wait_until("both tasks", || host.background_tasks().unwrap()["running"] == 2);
         assert_eq!(host.call("task_output", &json!({"task_id":"b1"})).unwrap(),
-            json!({"text":"tick 1\ntick 2\n","next":14,"skipped":false,"running":true}));
+            json!({"text":"tick 1\ntick 2\n","next":14,"skipped":false,"more":false,"running":true}));
         assert_eq!(host.call("task_output", &json!({"task_id":"b1","after":7})).unwrap()["text"], "tick 2\n");
         let log = host.call("task_output", &json!({"task_id":"a1"})).unwrap();
         assert_eq!((log["rows"][0]["message"]["content"].as_str(), log["rows"][1]["message"]["content"][0]["text"].as_str()),

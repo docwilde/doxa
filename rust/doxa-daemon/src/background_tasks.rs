@@ -3,8 +3,9 @@
 //! The CLI reports tasks in `system` frames, which keep arriving after the turn
 //! that started them has ended. This book turns them into one bounded snapshot
 //! that clients can replace wholesale.
+use doxa_lore::stream::StreamScrubber;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, io};
 
 const MAX_RUNNING: usize = 24;
 const MAX_FINISHED: usize = 10;
@@ -16,6 +17,9 @@ const MAX_SUMMARY: usize = 240;
 const MAX_LOG: usize = 256 * 1024;
 const MAX_LOG_TEXT: usize = 8 * 1024;
 const MAX_LOG_REPLY: usize = 40 * 1024;
+/// What is kept of one command's output, and one reply about it.
+const MAX_OUTPUT: usize = 64 * 1024;
+const MAX_OUTPUT_REPLY: usize = 8 * 1024;
 
 /// What a subagent was told and did, as message records a client can render
 /// like a conversation. Rows are numbered, so a client asks for news only.
@@ -48,11 +52,93 @@ impl TaskLog {
     }
 }
 
+/// A command's output as clients may see it. Claude returns the last 8 KiB of
+/// the raw text. A secret can be printed across two reads, so one scrubber reads
+/// the whole output, and clients count positions in the text it has released.
+#[derive(Default)]
+struct CommandOutput {
+    scrubber: StreamScrubber,
+    /// Raw bytes read so far.
+    raw: u64,
+    /// The next text may begin inside a word or a key block.
+    cut: bool,
+    released: String,
+    /// Released bytes that are no longer kept.
+    dropped: u64,
+    /// Where text is missing.
+    gap: Option<u64>,
+}
+
+impl CommandOutput {
+    fn end(&self) -> u64 { self.dropped + self.released.len() as u64 }
+
+    fn lose(&mut self) {
+        self.scrubber = StreamScrubber::default();
+        self.cut = true;
+        self.gap = Some(self.end());
+    }
+
+    fn read(&mut self, value: &Value, finished: bool, scrub: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+        let output = value["output"].as_str().ok_or("Claude returned no output")?;
+        let total = value["total_bytes"].as_u64().unwrap_or(output.len() as u64);
+        let first = total.saturating_sub(output.len() as u64);
+        // An output that shrank was replaced. Start over.
+        if total < self.raw { *self = Self::default(); }
+        if first > self.raw { self.lose(); }
+        let mut start = self.raw.saturating_sub(first) as usize;
+        while !output.is_char_boundary(start) { start += 1; }
+        let mut text = &output[start..];
+        self.raw = total;
+        if self.cut {
+            text = after_cut(text);
+            self.cut = text.is_empty();
+        }
+        let mut scrub = |text: &str| scrub(text).ok_or_else(|| io::Error::other("scrub failed"));
+        let clean = self.scrubber.push(text, &mut scrub).and_then(|mut clean| {
+            if finished { clean.push_str(&self.scrubber.finish(&mut scrub)?); }
+            Ok(clean)
+        });
+        let Ok(clean) = clean else {
+            self.lose();
+            return Err("Task output could not be scrubbed".into());
+        };
+        self.released.push_str(&clean);
+        if self.released.len() > MAX_OUTPUT {
+            let mut excess = self.released.len() - MAX_OUTPUT;
+            while !self.released.is_char_boundary(excess) { excess += 1; }
+            self.released.drain(..excess);
+            self.dropped += excess as u64;
+        }
+        Ok(())
+    }
+
+    fn since(&self, after: u64) -> Value {
+        let after = if after > self.end() { 0 } else { after };
+        let mut start = after.saturating_sub(self.dropped) as usize;
+        while !self.released.is_char_boundary(start) { start += 1; }
+        let mut end = self.released.len().min(start + MAX_OUTPUT_REPLY);
+        while !self.released.is_char_boundary(end) { end -= 1; }
+        let next = self.dropped + end as u64;
+        json!({"text":&self.released[start..end],"next":next,"more":next < self.end(),
+            "skipped":after < self.dropped || self.gap.is_some_and(|gap| (after..=next).contains(&gap))})
+    }
+}
+
+/// Text that begins at an unknown place, without a first part that may be the
+/// rest of a secret: a half word, or a key block whose beginning is missing.
+fn after_cut(text: &str) -> &str {
+    let text = text.find(char::is_whitespace).map_or("", |end| &text[end..]).trim_start();
+    match text.find("-----END ") {
+        Some(end) if !text[..end].contains("-----BEGIN ") =>
+            text[end..].split_once('\n').map_or("", |(_, rest)| rest),
+        _ => text,
+    }
+}
+
 /// How urgently a changed snapshot should reach clients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Change { None, Progress, State }
 
-#[derive(Clone, Debug)]
 struct Task {
     id: String,
     parent: Option<String>,
@@ -71,6 +157,7 @@ struct Task {
     call: Option<String>,
     accepts_messages: bool,
     log: TaskLog,
+    output: CommandOutput,
 }
 
 #[derive(Default)]
@@ -95,12 +182,20 @@ fn kind(task_type: &str) -> &'static str {
     }
 }
 
+/// Scrub the first `limit` bytes of a text. A secret that reaches past the cut
+/// is left out: its remaining half would not be recognized.
+fn scrub_start(raw: &str, limit: usize, scrub: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if raw.len() <= limit { return scrub(raw); }
+    let mut end = limit;
+    while !raw.is_char_boundary(end) { end -= 1; }
+    StreamScrubber::default().push(&raw[..end], |text| scrub(text).ok_or_else(|| io::Error::other("scrub failed"))).ok()
+}
+
 /// Scrub one text and cut it on a character boundary, keeping its lines.
 fn excerpt(raw: &str, scrub: &dyn Fn(&str) -> Option<String>) -> String {
-    let mut end = raw.len().min(4 * MAX_LOG_TEXT);
-    while !raw.is_char_boundary(end) { end -= 1; }
-    let Some(clean) = scrub(&raw[..end]) else { return "[unavailable]".into(); };
-    if end == raw.len() && clean.len() <= MAX_LOG_TEXT { return clean; }
+    const LIMIT: usize = 4 * MAX_LOG_TEXT;
+    let Some(clean) = scrub_start(raw, LIMIT, scrub) else { return "[unavailable]".into(); };
+    if raw.len() <= LIMIT && clean.len() <= MAX_LOG_TEXT { return clean; }
     let mut end = clean.len().min(MAX_LOG_TEXT);
     while !clean.is_char_boundary(end) { end -= 1; }
     format!("{}\n[cut at {} KiB]", &clean[..end], MAX_LOG_TEXT / 1024)
@@ -109,9 +204,7 @@ fn excerpt(raw: &str, scrub: &dyn Fn(&str) -> Option<String>) -> String {
 /// Scrub, flatten to one line and cut on a character boundary.
 fn label(value: &Value, limit: usize, scrub: &dyn Fn(&str) -> Option<String>) -> String {
     let Some(raw) = value.as_str().filter(|text| !text.trim().is_empty()) else { return String::new(); };
-    let mut end = raw.len().min(4096);
-    while !raw.is_char_boundary(end) { end -= 1; }
-    let Some(clean) = scrub(&raw[..end]) else { return "[unavailable]".into(); };
+    let Some(clean) = scrub_start(raw, 4096, scrub) else { return "[unavailable]".into(); };
     let line = clean.split_whitespace().collect::<Vec<_>>().join(" ")
         .chars().filter(|character| !character.is_control()).collect::<String>();
     if line.len() <= limit { return line; }
@@ -153,7 +246,7 @@ impl TaskBook {
             activity: String::new(), summary: String::new(),
             status: "running", started_at: now, ended_at: None, tokens: None, tool_uses: None,
             call: task_id(&frame["tool_use_id"]), accepts_messages: frame["accepts_messages"] == true,
-            log: TaskLog::default(),
+            log: TaskLog::default(), output: CommandOutput::default(),
         };
         let id = task.id.clone();
         // A continued agent reuses its ID, so a start always replaces the row.
@@ -161,8 +254,8 @@ impl TaskBook {
         match self.tasks.iter_mut().find(|old| old.id == task.id) {
             Some(old) => {
                 let started_at = if old.status == "running" { old.started_at } else { now };
-                let log = std::mem::take(&mut old.log);
-                *old = Task { started_at, log, ..task };
+                let (log, output) = (std::mem::take(&mut old.log), std::mem::take(&mut old.output));
+                *old = Task { started_at, log, output, ..task };
             }
             None => self.tasks.push(task),
         }
@@ -238,6 +331,7 @@ impl TaskBook {
                         started_at: row["start_time"].as_u64().filter(|start| *start <= now).unwrap_or(now),
                         ended_at: None, tokens: None, tool_uses: None, call: None,
                         accepts_messages: row["accepts_messages"] == true, log: TaskLog::default(),
+                        output: CommandOutput::default(),
                     });
                     change = Change::State;
                 }
@@ -307,6 +401,16 @@ impl TaskBook {
         let mut reply = task.log.since(after);
         reply["running"] = json!(task.status == "running");
         Some(reply)
+    }
+
+    /// A command's output from position `after`. `value` is Claude's reply.
+    pub(crate) fn command_output(&mut self, id: &str, value: &Value, after: u64, scrub: &dyn Fn(&str) -> Option<String>) -> Result<Value, String> {
+        let task = self.tasks.iter_mut().find(|task| task.id == id).ok_or("Claude no longer keeps this task")?;
+        let running = task.status == "running";
+        task.output.read(value, !running, scrub)?;
+        let mut reply = task.output.since(after);
+        reply["running"] = json!(running);
+        Ok(reply)
     }
 
     /// Whether a task is known, and whether it still runs.
@@ -402,20 +506,6 @@ impl Task {
     }
 }
 
-/// The part of a command's output past byte `after`. Claude returns the last
-/// 8 KiB, so a slow client can miss a stretch in between.
-pub(crate) fn command_output(value: &Value, after: u64, scrub: &dyn Fn(&str) -> Option<String>) -> Result<Value, String> {
-    let output = value["output"].as_str().ok_or("Claude returned no output")?;
-    let total = value["total_bytes"].as_u64().unwrap_or(output.len() as u64);
-    let first = total.saturating_sub(output.len() as u64);
-    // An output that shrank was replaced. Start over.
-    let after = if after > total { 0 } else { after };
-    let mut start = after.saturating_sub(first) as usize;
-    while !output.is_char_boundary(start) { start += 1; }
-    let text = scrub(&output[start..]).ok_or("Task output could not be scrubbed")?;
-    Ok(json!({"text":text,"next":total,"skipped":after < first}))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,17 +585,100 @@ mod tests {
         assert!(book.agent_output("a1", 999).unwrap()["rows"].as_array().unwrap().is_empty());
     }
 
+    fn command() -> TaskBook {
+        let mut book = TaskBook::default();
+        book.observe(&start("b1", "local_bash", true, None), 1, &keep);
+        book
+    }
+    fn tail(output: &str, total: u64) -> Value { json!({"output":output,"total_bytes":total}) }
+
     #[test]
     fn command_output_continues_where_the_client_stopped() {
-        let tail = |output: &str, total: u64| json!({"output":output,"total_bytes":total});
-        let read = |value: &Value, after| command_output(value, after, &keep).unwrap();
-        assert_eq!(read(&tail("tick 1\ntick 2\n", 14), 7), json!({"text":"tick 2\n","next":14,"skipped":false}));
-        assert_eq!(read(&tail("tick 1\n", 7), 7)["text"], "");
-        assert_eq!(read(&tail("later\n", 9000), 100), json!({"text":"later\n","next":9000,"skipped":true}), "missed a stretch");
-        assert_eq!(read(&tail("new\n", 4), 50), json!({"text":"new\n","next":4,"skipped":false}), "a replaced output starts over");
-        assert_eq!(read(&tail("éé", 4), 1)["text"], "é", "never half a character");
-        assert!(command_output(&json!({}), 0, &keep).is_err());
-        assert!(command_output(&tail("x", 1), 0, &|_| None).is_err(), "unscrubbed output is withheld");
+        let mut book = command();
+        let mut read = |value: &Value, after| book.command_output("b1", value, after, &keep).unwrap();
+        assert_eq!(read(&tail("tick 1\ntick 2\n", 14), 0),
+            json!({"text":"tick 1\ntick 2\n","next":14,"skipped":false,"more":false,"running":true}));
+        assert_eq!(read(&tail("tick 1\ntick 2\n", 14), 7)["text"], "tick 2\n", "a second client has its own position");
+        assert_eq!(read(&tail("tick 1\ntick 2\n", 14), 14)["text"], "");
+        let late = read(&tail("half a line\nlater\n", 9000), 14);
+        assert_eq!((late["text"].as_str(), late["next"].as_u64(), late["skipped"].as_bool()),
+            (Some("a line\nlater\n"), Some(27), Some(true)), "missed a stretch");
+        assert_eq!(read(&tail("later\nend\n", 9004), 27)["skipped"], false);
+        let replaced = read(&tail("new\n", 4), 31);
+        assert_eq!((replaced["text"].as_str(), replaced["next"].as_u64()), (Some("new\n"), Some(4)), "a replaced output starts over");
+        assert_eq!(read(&tail("new\néé ", 9), 5)["text"], "é ", "never half a character");
+        // 100 KB in parts of 8 KB: every reply fits, and the oldest text goes.
+        let mut raw = String::from("new\néé ");
+        while raw.len() < 100_000 {
+            raw.push_str(&"0123456 ".repeat(1000));
+            read(&tail(&raw[raw.len().saturating_sub(8 * 1024)..], raw.len() as u64), 0);
+        }
+        let mut seen = 0;
+        let mut after = 0;
+        loop {
+            let reply = read(&tail(&raw[raw.len().saturating_sub(8 * 1024)..], raw.len() as u64), after);
+            seen += reply["text"].as_str().unwrap().len();
+            assert_eq!(reply["skipped"], after == 0);
+            after = reply["next"].as_u64().unwrap();
+            if reply["more"] != true { break; }
+        }
+        assert_eq!((seen, after), (MAX_OUTPUT, raw.len() as u64));
+        assert!(book.command_output("b1", &json!({}), 0, &keep).is_err());
+        assert!(book.command_output("gone", &tail("x", 1), 0, &keep).is_err());
+        assert!(command().command_output("b1", &tail("x ", 2), 0, &|_| None).is_err(), "unscrubbed output is withheld");
+    }
+
+    #[test]
+    fn no_way_of_reading_a_command_shows_a_secret_it_printed() {
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----", "c2VjcmV0c2VjcmV0c2VjcmV0\n".repeat(6));
+        // Stands in for LORE: whole secrets only, as its patterns need.
+        let scrub = |text: &str| {
+            let mut text = text.replace("opaque-account-key", "***").replace("password='two words'", "password='***'");
+            while let Some(start) = text.find("-----BEGIN PRIVATE KEY-----") {
+                let end = text[start..].find("-----END PRIVATE KEY-----").map_or(text.len(), |end| start + end + 25);
+                text.replace_range(start..end, "[key]");
+            }
+            Some(text)
+        };
+        let raw = format!("start\ntoken opaque-account-key ok\npassword='two words'\n{key}\nend of output");
+        let secret = |text: &str| ["opaque", "account-key", "words'", "c2VjcmV0"].iter().any(|part| text.contains(part));
+        // Claude's reply after every byte, and after every ninth.
+        for step in [1, 9] {
+            let mut book = command();
+            let (mut after, mut shown) = (0, String::new());
+            for end in (1..raw.len()).step_by(step).chain([raw.len()]) {
+                if end == raw.len() { book.observe(&json!({"subtype":"task_notification","task_id":"b1","status":"completed"}), 5, &keep); }
+                let reply = book.command_output("b1", &tail(&raw[..end], end as u64), after, &scrub).unwrap();
+                shown.push_str(reply["text"].as_str().unwrap());
+                after = reply["next"].as_u64().unwrap();
+            }
+            assert_eq!(shown, "start\ntoken *** ok\npassword='***'\n[key]\nend of output");
+            for after in 0..=shown.len() as u64 {
+                let reply = book.command_output("b1", &tail(&raw, raw.len() as u64), after, &scrub).unwrap();
+                assert!(!secret(reply["text"].as_str().unwrap()), "{reply}");
+            }
+        }
+        // The first reply begins anywhere in a longer output.
+        for start in 1..raw.len() {
+            let mut book = command();
+            let reply = book.command_output("b1", &tail(&raw[start..], raw.len() as u64 + 9000), 0, &scrub).unwrap();
+            let text = reply["text"].as_str().unwrap();
+            assert!(!text.contains("opaque") && !text.contains("account-key") && !text.contains("c2VjcmV0"), "{start}: {text}");
+            assert_eq!(reply["skipped"], true);
+        }
+    }
+
+    #[test]
+    fn a_secret_across_the_cut_of_a_long_text_is_left_out() {
+        let scrub = |text: &str| Some(text.replace("opaque-account-key", "***"));
+        for before in 4096 - 20..4096 {
+            let raw = format!("{}{} opaque-account-key {}", "word ".repeat(before / 5), "x".repeat(before % 5), "tail ".repeat(8000));
+            assert!(!scrub_start(&raw, 4096, &scrub).unwrap().contains("opaque"), "{before}");
+        }
+        let raw = format!("{}opaque-account-key {}", "word ".repeat(6552), "tail ".repeat(8000));
+        assert!(!excerpt(&raw, &scrub).contains("opaque"));
+        assert!(excerpt(&raw, &scrub).ends_with("[cut at 8 KiB]"));
+        assert_eq!(scrub_start("short opaque-account-key", 4096, &scrub).unwrap(), "short ***");
     }
 
     /// Frame order and fields recorded from Claude Code 2.1.346.
