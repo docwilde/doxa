@@ -987,6 +987,10 @@ pub struct InputRequest {
     review_available: bool,
     review_seen: Cell<usize>,
     review_complete: Cell<bool>,
+    /// Rows of the request and how many fit at once, from the last paint.
+    review_rows: Cell<(usize, usize)>,
+    /// When a press last moved on through the request instead of approving it.
+    read_on: Option<Instant>,
     pub free_text: String,
     pub free_cursor: usize,
     pub scroll: u16,
@@ -1095,10 +1099,50 @@ impl InputRequest {
             },
             review_seen: Cell::new(0),
             review_complete: Cell::new(false),
+            review_rows: Cell::new((0, 0)),
+            read_on: None,
             free_text: String::new(),
             free_cursor: 0,
             scroll: 0,
         })
+    }
+
+    /// What the first choice does right now. A request that must be read in
+    /// full cannot be approved before its last row was on screen.
+    fn approve_label(&self) -> String {
+        if !self.require_full_review || self.review_complete.get() { return "Approve · A".into(); }
+        if !self.review_available { return "Cannot approve · the request is incomplete".into(); }
+        match self.review_rows.get().0.saturating_sub(self.review_seen.get()) {
+            0 | 1 => "Read on · A · 1 more row".into(),
+            rows => format!("Read on · A · {rows} more rows"),
+        }
+    }
+
+    /// Scroll no further than the last page, or scrolling back seems stuck.
+    fn scroll_request(&mut self, rows: i32) {
+        let (total, page) = self.review_rows.get();
+        let wanted = (i32::from(self.scroll) + rows).clamp(0, i32::from(u16::MAX)) as usize;
+        let last = if self.require_full_review && page > 0 { total.saturating_sub(page) } else { usize::from(u16::MAX) };
+        self.scroll = wanted.min(last) as u16;
+    }
+
+    /// Whether an approval may go out now. If not, the press moves on to the
+    /// next unread part. A key held down, or a second click of a double-click,
+    /// pages to the end but never goes on to approve.
+    fn approve_or_read_on(&mut self, now: Instant) -> Result<(), &'static str> {
+        const PAUSE: Duration = Duration::from_millis(500);
+        if !self.require_full_review { return Ok(()); }
+        if !self.review_available { return Err("This request is incomplete and can only be denied"); }
+        if self.review_complete.get() {
+            if self.read_on.is_none_or(|last| now.saturating_duration_since(last) >= PAUSE) { return Ok(()); }
+            self.read_on = Some(now);
+            return Err("End of the request · press A again to approve");
+        }
+        let (total, page) = self.review_rows.get();
+        if page == 0 { return Err("Read the complete request before approving"); }
+        self.scroll = self.review_seen.get().min(total.saturating_sub(page)).min(usize::from(u16::MAX)) as u16;
+        self.read_on = Some(now);
+        Err("Read the request to its end, then approve")
     }
 
     fn freeform(&self) -> bool {
@@ -1108,6 +1152,8 @@ impl InputRequest {
                     || question.is_other && self.selected > question.options.len()
             })
     }
+
+    fn choice_count(&self) -> usize { if self.can_grant_for_session() { 3 } else { 2 } }
 
     fn can_grant_for_session(&self) -> bool {
         if self.kind != "permission" {
@@ -1193,11 +1239,8 @@ fn input_request_body(
             body.push_str("Question unavailable\n");
         }
     } else {
-        let labels: &[&str] = if request.can_grant_for_session() {
-            &["Approve · A", "Deny · D / Esc", "Always approve this tool · L"]
-        } else {
-            &["Approve · A", "Deny · D / Esc"]
-        };
+        let mut labels = vec![request.approve_label(), "Deny · D / Esc".to_owned()];
+        if request.can_grant_for_session() { labels.push("Always approve this tool · L".into()); }
         for (i, label) in labels.iter().enumerate() {
             option_rows.push(body.lines().count());
             if request.selected == i + 1 {
@@ -1224,9 +1267,51 @@ fn input_request_body(
     (body, selected_row, option_rows)
 }
 
+/// A request that must be read in full: the choices on top, always in sight,
+/// and below them the part of the request that is scrolled to. Painting it is
+/// what marks rows as read.
+struct ReviewPage {
+    choices: Vec<String>,
+    gap: bool,
+    rows: Vec<String>,
+    total: usize,
+    start: usize,
+}
+
+fn review_page(request: &InputRequest, menu: Rect) -> ReviewPage {
+    // One column less than the box holds: the scrollbar would cover the last
+    // character of every row, in a request that has to be read in full.
+    let width = usize::from(menu.width.saturating_sub(3)).max(1);
+    let visible = usize::from(menu.height.saturating_sub(2));
+    let choices = request.choice_count();
+    let gap = visible > choices + 2;
+    let page = visible.saturating_sub(choices + usize::from(gap)).max(1);
+    let detail: Vec<String> = markdown::sanitize(&request.heading).lines()
+        .flat_map(|line| crate::memory_menu::wrap_review(line, width)).collect();
+    let total = detail.len();
+    let start = usize::from(request.scroll).min(total.saturating_sub(page));
+    request.review_rows.set((total, page));
+    // Only rows that follow on from the ones already seen count as read.
+    let seen = request.review_seen.get();
+    if start <= seen {
+        let end = (start + page).min(total);
+        request.review_seen.set(seen.max(end));
+        request.review_complete.set(request.review_complete.get() || request.review_available && end >= total);
+    }
+    let body = input_request_body(request, width).0;
+    let mut choices: Vec<String> = body.lines().take(choices).map(str::to_owned).collect();
+    if request.sending { choices[0] = "▸ Sending answer…".into(); }
+    ReviewPage { choices, gap, rows: detail.into_iter().skip(start).take(page).collect(), total, start }
+}
+
 fn input_request_option_at(request: &InputRequest, menu: Rect, row: u16) -> Option<usize> {
     if request.sending || row <= menu.y || row >= menu.bottom().saturating_sub(1) {
         return None;
+    }
+    if request.require_full_review {
+        // The choices stay on the first rows while the request scrolls.
+        let option = usize::from(row - menu.y);
+        return (option <= request.choice_count()).then_some(option);
     }
     let (body, _, option_rows) =
         input_request_body(request, usize::from(menu.width.saturating_sub(4)));
@@ -1236,28 +1321,17 @@ fn input_request_option_at(request: &InputRequest, menu: Rect, row: u16) -> Opti
     let lines: Vec<Line> = body
         .lines()
         .enumerate()
-        .flat_map(|(line_index, text)| {
-            let texts = if request.require_full_review {
-                crate::memory_menu::wrap_review(
-                    text,
-                    usize::from(menu.width.saturating_sub(2)).max(1),
+        .map(|(line_index, text)| {
+            if let Some(option) = option_rows.iter().rposition(|&start| {
+                start == line_index || request.kind == "ask_user" && start <= line_index
+            }) {
+                Line::styled(
+                    text.to_owned(),
+                    Style::default().bg(Color::Rgb(0, 0, (option + 1) as u8)),
                 )
             } else {
-                vec![text.to_owned()]
-            };
-            let option_rows = &option_rows;
-            texts.into_iter().map(move |text| {
-                if let Some(option) = option_rows.iter().rposition(|&start| {
-                    start == line_index || request.kind == "ask_user" && start <= line_index
-                }) {
-                    Line::styled(
-                        text.to_owned(),
-                        Style::default().bg(Color::Rgb(0, 0, (option + 1) as u8)),
-                    )
-                } else {
-                    Line::from(text.to_owned())
-                }
-            })
+                Line::from(text.to_owned())
+            }
         })
         .collect();
     let total = wrapped_rows(&body, usize::from(menu.width.saturating_sub(2)));

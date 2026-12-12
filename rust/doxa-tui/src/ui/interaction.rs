@@ -38,6 +38,7 @@ impl App {
                 for request in &mut self.input_requests {
                     request.review_seen.set(0);
                     request.review_complete.set(false);
+                    request.review_rows.set((0, 0));
                     request.scroll = 0;
                 }
                 self.size = Rect::new(0, 0, w, h);
@@ -1828,8 +1829,11 @@ impl App {
         let kind = self.input_requests[index].kind.clone();
         let can_grant_for_session = self.input_requests[index].can_grant_for_session();
         if kind != "ask_user" {
-            let page = self.active_chooser_rect().map_or(1, |menu| menu.height.saturating_sub(2).max(1));
-            let choices = if can_grant_for_session { 3 } else { 2 };
+            let page = match self.input_requests[index].review_rows.get().1 {
+                0 => self.active_chooser_rect().map_or(1, |menu| i32::from(menu.height.saturating_sub(2).max(1))),
+                rows => rows.min(1024) as i32,
+            };
+            let choices = self.input_requests[index].choice_count();
             match key.code {
                 KeyCode::Up => {
                     let selected = self.input_requests[index].selected;
@@ -1842,13 +1846,11 @@ impl App {
                     return true;
                 }
                 KeyCode::PageUp => {
-                    self.input_requests[index].scroll =
-                        self.input_requests[index].scroll.saturating_sub(page);
+                    self.input_requests[index].scroll_request(-page);
                     return true;
                 }
                 KeyCode::PageDown => {
-                    self.input_requests[index].scroll =
-                        self.input_requests[index].scroll.saturating_add(page);
+                    self.input_requests[index].scroll_request(page);
                     return true;
                 }
                 _ => {}
@@ -1923,11 +1925,8 @@ impl App {
                         self.notice = "Enlarge the active pane to review and approve".into();
                         return true;
                     }
-                    if self.input_requests[index].require_full_review
-                        && (!self.input_requests[index].review_available
-                            || !self.input_requests[index].review_complete.get())
-                    {
-                        self.notice = "Read the complete request before approving".into();
+                    if let Err(reason) = self.input_requests[index].approve_or_read_on(Instant::now()) {
+                        self.notice = reason.into();
                         return true;
                     }
                     Some(if scope == "session" {
@@ -2580,11 +2579,11 @@ impl App {
             if !self.input_requests[index].sending && self.active_chooser_rect().is_some_and(|menu| menu.contains(ratatui::layout::Position::new(mouse.column, mouse.row))) {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => {
-                        self.input_requests[index].scroll = self.input_requests[index].scroll.saturating_sub(1);
+                        self.input_requests[index].scroll_request(-1);
                         return true;
                     }
                     MouseEventKind::ScrollDown => {
-                        self.input_requests[index].scroll = self.input_requests[index].scroll.saturating_add(1);
+                        self.input_requests[index].scroll_request(1);
                         return true;
                     }
                     _ => {}

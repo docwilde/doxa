@@ -7,6 +7,12 @@ the stable 2.0 release has not been cut.
 
 ## 2.0.0-beta.98 — 2026-12-12
 
+**Approvals**
+
+- Fix **A** and clicks doing nothing on a long approval request from Antigravity, Codex, DeepSeek, GLM or a delegated session. The box offered **`Approve`** although it wanted the rest read first.
+- Such a request now says **`Read on · A · 12 more rows`**, and **A**, Enter or a click moves on. Approving takes a new press at the end, so a held key cannot approve. The choices stay in sight, and the scrollbar no longer hides the last character of each row.
+- Show an Antigravity request without its repeated arguments and internal IDs. Most now fit without scrolling.
+
 **Tool calls**
 
 - Keep a long result or input folded inside an open tool call, as one line such as **`Result · 412 lines · Enter`**. Up to 20 rows still show at once.

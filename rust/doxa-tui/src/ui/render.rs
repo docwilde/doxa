@@ -1913,35 +1913,16 @@ impl App {
         let (body, selected_row, _) =
             input_request_body(request, usize::from(modal.width.saturating_sub(4)));
         let question = request.questions.get(request.step);
-        let reviewed_body;
         let mut scroll = request.scroll;
-        let body = if request.require_full_review {
-            reviewed_body = body
-                .lines()
-                .flat_map(|line| {
-                    crate::memory_menu::wrap_review(
-                        line,
-                        usize::from(modal.width.saturating_sub(2)).max(1),
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let total = reviewed_body.lines().count();
-            let start = usize::from(request.scroll)
-                .min(total.saturating_sub(usize::from(modal.height.saturating_sub(2))));
-            scroll = start as u16;
-            let seen = request.review_seen.get();
-            let end = start + usize::from(modal.height.saturating_sub(2));
-            if start <= seen {
-                request.review_seen.set(seen.max(end));
-                request
-                    .review_complete
-                    .set(request.review_complete.get() || request.review_available && end >= total);
-            }
-            reviewed_body.as_str()
-        } else {
-            body.as_str()
-        };
+        let page = request.require_full_review.then(|| super::review_page(request, modal));
+        let reviewed;
+        let (body, selected_row) = if let Some(page) = &page {
+            let mut text = page.choices.join("\n");
+            text.push_str(if page.gap { "\n\n" } else { "\n" });
+            text.push_str(&page.rows.join("\n"));
+            reviewed = text;
+            (reviewed.as_str(), Some(request.selected.saturating_sub(1)))
+        } else { (body.as_str(), selected_row) };
         let visible = usize::from(modal.height.saturating_sub(2));
         let lines: Vec<Line> = body
             .lines()
@@ -2020,16 +2001,17 @@ impl App {
                 .border_style(Style::default().fg(theme::ACCENT))
                 .style(Style::default().fg(theme::SECONDARY).bg(theme::RAISED)),
         );
-        let widget = if request.require_full_review {
-            widget
-        } else {
-            widget.wrap(Wrap { trim: false })
-        };
-        let total = if request.require_full_review {
-            body.lines().count()
-        } else {
-            wrapped_rows(body, usize::from(modal.width.saturating_sub(2)))
-        };
+        if let Some(page) = &page {
+            // Rows are wrapped already, and only the request below the choices
+            // scrolls.
+            frame.render_widget(widget, modal);
+            let above = (page.choices.len() + usize::from(page.gap)) as u16;
+            let below = Rect::new(modal.x, modal.y + above, modal.width, modal.height.saturating_sub(above));
+            draw_menu_scrollbar(frame, below, page.total, page.rows.len(), page.start);
+            return;
+        }
+        let widget = widget.wrap(Wrap { trim: false });
+        let total = wrapped_rows(body, usize::from(modal.width.saturating_sub(2)));
         scroll = scroll.min(total.saturating_sub(visible).min(u16::MAX as usize) as u16);
         frame.render_widget(widget.scroll((scroll, 0)), modal);
         draw_menu_scrollbar(frame, modal, total, visible, usize::from(scroll));
