@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-claude"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "doxa-input",
  "doxa-isolation",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-codegraph"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "libc",
  "proc-macro2",
@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-daemon"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "doxa-claude",
  "doxa-engines",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-engines"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "doxa-input",
  "doxa-isolation",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-fleet"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "doxa-isolation",
  "doxa-protocol",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-hub"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-input"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-isolation"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "doxa-router",
  "errno",
@@ -613,9 +613,9 @@ dependencies = [
 
 [[package]]
 name = "doxa-lore"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
- "doxa-codegraph 2.0.0-beta.94",
+ "doxa-codegraph 2.0.0-beta.95",
  "doxa-state",
  "doxa-vendors",
  "libc",
@@ -627,7 +627,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-mcp"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "doxa-vendors",
  "libc",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-peers"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "bytes",
  "doxa-isolation",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-protocol"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "serde",
  "serde_json",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-remote"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "bytes",
  "doxa-lore",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-remote-wire"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-router"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "doxa-vendors",
  "libc",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-runtime"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "doxa-input",
  "doxa-protocol",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-state"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "libc",
  "serde",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-transcript"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "doxa-vendors",
  "libc",
@@ -753,11 +753,11 @@ dependencies = [
 
 [[package]]
 name = "doxa-tui"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "crossterm",
  "doxa-claude",
- "doxa-codegraph 2.0.0-beta.94",
+ "doxa-codegraph 2.0.0-beta.95",
  "doxa-engines",
  "doxa-fleet",
  "doxa-input",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-vendors"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "futures-util",
  "libc",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-worktrees"
-version = "2.0.0-beta.94"
+version = "2.0.0-beta.95"
 dependencies = [
  "doxa-isolation",
  "doxa-state",
@@ -889,7 +889,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1593,8 +1593,8 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "lore-core"
-version = "0.62.36"
-source = "git+https://github.com/docwilde/LORE?rev=3c26acd111451f52f936cc0caa357e35126b2e8e#3c26acd111451f52f936cc0caa357e35126b2e8e"
+version = "0.62.39"
+source = "git+https://github.com/docwilde/LORE?rev=ea1bdba78a0f4105fb17e67570d07af4a9970125#ea1bdba78a0f4105fb17e67570d07af4a9970125"
 dependencies = [
  "doxa-codegraph 2.0.0-beta.90",
  "fancy-regex",
@@ -1940,7 +1940,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2209,7 +2209,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2589,7 +2589,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
