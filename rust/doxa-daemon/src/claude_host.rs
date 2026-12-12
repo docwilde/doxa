@@ -1027,7 +1027,10 @@ fn resolve(cli: &mut Cli, id: &str, request: &Value, answer: &Value) -> Result<(
     } else if request["tool_name"] != "AskUserQuestion" && allowed {
         json!({"behavior":"allow","updatedInput":request["input"],"toolUseID":request["tool_use_id"]})
     } else {
-        json!({"behavior":"deny","message":"User declined this tool request","interrupt":false,"toolUseID":request["tool_use_id"]})
+        let message = if answer["unreviewable"] == true {
+            "DOXA denied this tool request because the user could not review it: it was too large, or too many were waiting. Use smaller requests, one at a time."
+        } else { "User declined this tool request" };
+        json!({"behavior":"deny","message":message,"interrupt":false,"toolUseID":request["tool_use_id"]})
     };
     cli.respond(id, Ok(response))
 }
@@ -1935,7 +1938,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                         if send_event(&events, json!({"type":"needs_input","data":data})) {
                             inputs.insert(id, PendingInput::Tool(request.clone()));
                         } else {
-                            let _ = resolve(&mut cli, &id, request, &json!({"decision":"deny"}));
+                            let _ = resolve(&mut cli, &id, request, &json!({"decision":"deny","unreviewable":true}));
                         }
                     }
                     Some("mcp_message") => {

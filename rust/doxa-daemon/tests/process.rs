@@ -2007,6 +2007,32 @@ fn claude_session_reopens_after_a_bad_turn_in_the_mode_it_was_closed_in() {
 }
 
 #[test]
+fn claude_hears_that_a_large_request_was_denied_and_the_turn_goes_on() {
+    let dir=tempfile::tempdir().unwrap();let script=dir.path().join("claude-large-request.py");
+    claude_fixture(&script,"",r#"if frame['type']=='user':
+  for name,size in [('small',10),('large',50*1024)]:
+   emit({'type':'control_request','request_id':name,'request':{'subtype':'can_use_tool','tool_name':'Write','tool_use_id':name,'input':{'file_path':name,'content':'word '*(size//5)}}})
+ elif frame['type']=='control_response':
+  reply=frame['response'];root.joinpath(reply['request_id']+'.json').write_text(json.dumps(reply['response']))
+  if reply['request_id']=='small': result()
+"#);
+    let mut process=Process::start_claude(dir.path(),&script);let (mut reader,mut socket)=process.connect();receive(&mut reader);
+    send(&mut socket,json!({"type":"attach","cursor":null}));send(&mut socket,json!({"type":"prompt","id":1,"text":"write"}));
+    let shown=claude_receive_until(&mut reader,|f|f["event"]["type"]=="needs_input");assert_eq!(shown["event"]["data"]["id"],"small");
+    let refused=claude_receive_until(&mut reader,|f|f["event"]["type"]=="needs_input_refused");
+    assert_eq!(refused["event"]["data"],json!({"id":"large","tool_name":"Write","reason":"it is too large to review"}));
+    wait_until(||dir.path().join("large.json").exists());
+    claude_receive_until(&mut reader,|f|f["event"]["type"]=="needs_input_resolved");
+    send(&mut socket,json!({"type":"call","id":2,"method":"answer_needs_input","params":{"id":"small","answer":{"decision":"allow"}}}));
+    let reply=claude_receive_until(&mut reader,|f|f["id"]==2);assert_eq!((&reply["ok"],&reply["applied"]),(&json!(true),&json!(true)),"{reply}");
+    claude_receive_until(&mut reader,|f|f["event"]["type"]=="turn_done");
+    let answer=|name:&str|->Value {serde_json::from_slice(&fs::read(dir.path().join(format!("{name}.json"))).unwrap()).unwrap()};
+    assert_eq!(answer("large")["behavior"],"deny");assert!(answer("large")["message"].as_str().unwrap().contains("too large"),"{}",answer("large"));
+    assert_eq!(answer("small")["behavior"],"allow");
+    send(&mut socket,json!({"type":"call","id":3,"method":"stop","params":{}}));claude_receive_until(&mut reader,|f|f["id"]==3);wait_until(||process.exited());
+}
+
+#[test]
 fn claude_controls_verify_effective_settings_and_broadcast_changes() {
     let dir=tempfile::tempdir().unwrap();let script=dir.path().join("claude-controls");
     claude_fixture(&script,"root.joinpath('pid').write_text(str(os.getpid()))",r#"if frame['type']=='user':
