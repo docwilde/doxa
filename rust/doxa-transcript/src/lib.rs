@@ -31,6 +31,12 @@ fn bad_data() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid JSON record")
 }
 
+/// Subtype of the row that marks a turn cut off by the end of DOXA.
+pub const CUT_OFF_TURN: &str = "doxa_turn_cut_off";
+/// Transcript length before the running turn. Replaces `transcript_bytes` while
+/// a turn runs.
+const BYTES_BEFORE_TURN: &str = "transcript_bytes_before_turn";
+
 /// Matches doxa.identity's `[0-9A-Za-z][0-9A-Za-z-]{0,127}`.
 pub fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
@@ -752,6 +758,45 @@ impl TranscriptStore {
         Ok(())
     }
 
+    /// Make the transcript of a turn that was cut off usable again: drop a last
+    /// row that was not written completely, and say that the turn was cut off,
+    /// unless nothing of it was saved or it already says so.
+    /// What was saved before the turn must still be there. The caller owns the
+    /// session and then writes a clean checkpoint.
+    pub fn close_cut_off_turn(&self, metadata: &Value, cwd: &str, timestamp: &str,
+        scrub: impl FnMut(&str) -> io::Result<String>) -> io::Result<()> {
+        owned_dir(&self.dir)?;
+        let mut file = OpenOptions::new().read(true).write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(self.transcript_path())?;
+        checked_file(&file)?;
+        let bytes = file.metadata()?.len();
+        // Rows are bounded, so the last complete one ends within this range.
+        let start = bytes.saturating_sub(MAX_TRANSCRIPT_BYTES as u64 + 2);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = Vec::new();
+        Read::by_ref(&mut file).take(bytes - start).read_to_end(&mut tail)?;
+        tail.truncate(tail.iter().rposition(|byte| *byte == b'\n').ok_or_else(bad_data)? + 1);
+        let end = start + tail.len() as u64;
+        let mut empty = false;
+        if let Some(before) = metadata.get(BYTES_BEFORE_TURN) {
+            let before = before.as_u64().filter(|before| (1..=end).contains(before)).ok_or_else(bad_data)?;
+            empty = before == end;
+            file.seek(SeekFrom::Start(before - 1))?;
+            let mut last = [0];
+            file.read_exact(&mut last)?;
+            if last != [b'\n'] { return Err(bad_data()); }
+        }
+        let rows = &tail[..tail.len() - 1];
+        let last = &rows[rows.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1)..];
+        // Change nothing in a file whose last complete row is damaged.
+        let last = serde_json::from_slice::<Value>(last).map_err(|_| bad_data())?;
+        if end < bytes { file.set_len(end)?; }
+        complete_transcript_boundary(&mut file)?;
+        if empty || last["subtype"] == CUT_OFF_TURN { return Ok(()); }
+        self.try_append(serde_json::json!({"type":"system","subtype":CUT_OFF_TURN,"sessionId":self.session_id,
+            "cwd":cwd,"timestamp":timestamp}), "claude", scrub)
+    }
+
     /// Merge metadata keys with the existing object, retaining future fields and writing atomically.
     pub fn write_thread(
         &self,
@@ -800,8 +845,10 @@ impl TranscriptStore {
             sync(&transcript, CheckpointBarrier::TranscriptData)?;
             sync(&directory, CheckpointBarrier::TranscriptEntry)?;
             value["transcript_bytes"] = Value::from(bytes);
+            value.as_object_mut().expect("thread metadata object").remove(BYTES_BEFORE_TURN);
         } else if value["turn_incomplete"] == true {
-            value.as_object_mut().expect("thread metadata object").remove("transcript_bytes");
+            let fields = value.as_object_mut().expect("thread metadata object");
+            if let Some(bytes) = fields.remove("transcript_bytes") { fields.insert(BYTES_BEFORE_TURN.into(), bytes); }
         }
         let bytes = serde_json::to_vec(&value)?;
         if bytes.len() as u64 > MAX_METADATA_BYTES {
@@ -870,6 +917,42 @@ mod checkpoint_tests {
     fn fields(incomplete: bool) -> Map<String, Value> {
         serde_json::from_value(json!({"thread_id":"thread-1","turn_incomplete":incomplete,
                                       "future":{"keep":true}})).unwrap()
+    }
+
+    #[test]
+    fn a_cut_off_turn_is_closed_without_losing_complete_rows() {
+        let (_root, store) = fixture();
+        store.write_thread(fields(false), str::to_owned).unwrap();
+        store.write_thread(fields(true), str::to_owned).unwrap();
+        let running = store.read_thread().unwrap().unwrap();
+        let before = fs::metadata(store.transcript_path()).unwrap().len();
+        assert!(running.get("transcript_bytes").is_none());
+        assert_eq!(running[BYTES_BEFORE_TURN], before);
+        store.append(json!({"type":"user","message":{"content":"cut off"}}), "claude", str::to_owned).unwrap();
+        OpenOptions::new().append(true).open(store.transcript_path()).unwrap().write_all(b"{\"type\":\"as").unwrap();
+        store.close_cut_off_turn(&running, "/work", "2026-12-13T00:00:00Z", |text| Ok(text.to_owned())).unwrap();
+        let rows = store.read_records().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[2]["message"]["content"], "cut off");
+        assert_eq!((&rows[3]["type"], &rows[3]["subtype"]), (&json!("system"), &json!(CUT_OFF_TURN)));
+        // Cut off again before the checkpoint was written.
+        store.close_cut_off_turn(&running, "/work", "2026-12-13T00:00:00Z", |text| Ok(text.to_owned())).unwrap();
+        assert_eq!(store.read_records().unwrap().len(), 4);
+        store.write_thread(fields(false), str::to_owned).unwrap();
+        let closed = store.read_thread().unwrap().unwrap();
+        assert!(closed.get(BYTES_BEFORE_TURN).is_none());
+        store.verify_thread_checkpoint(&closed).unwrap();
+        // The turn ended before its prompt was saved: the last answer is whole.
+        store.append(json!({"type":"assistant","message":{"content":"whole"}}), "claude", str::to_owned).unwrap();
+        store.write_thread(fields(false), str::to_owned).unwrap();
+        store.write_thread(fields(true), str::to_owned).unwrap();
+        store.close_cut_off_turn(&store.read_thread().unwrap().unwrap(), "/work", "2026-12-13T00:00:00Z", |text| Ok(text.to_owned())).unwrap();
+        assert_eq!(store.read_records().unwrap().len(), 5);
+
+        // Rows from before the turn are missing: that is not a cut-off turn.
+        OpenOptions::new().write(true).open(store.transcript_path()).unwrap().set_len(before - 10).unwrap();
+        assert!(store.close_cut_off_turn(&running, "/work", "2026-12-13T00:00:00Z", |text| Ok(text.to_owned())).is_err());
+        assert_eq!(fs::metadata(store.transcript_path()).unwrap().len(), before - 10, "nothing is changed on refusal");
     }
 
     #[test]

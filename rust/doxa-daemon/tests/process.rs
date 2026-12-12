@@ -194,6 +194,7 @@ model=args[args.index('--model')+1] if '--model' in args else 'opus'
 effort=args[args.index('--effort')+1] if '--effort' in args else 'high'
 def emit(row): print(json.dumps(row),flush=True)
 def result(error=False,cost=0): emit({{'type':'result','session_id':session,'is_error':error,'total_cost_usd':cost,'usage':{{'input_tokens':2,'output_tokens':3}}}})
+def report(): emit({{'type':'system','subtype':'init','session_id':session,'model':model}}); result(False,globals().get('total',0))
 def delta(text): emit({{'type':'stream_event','session_id':session,'event':{{'type':'content_block_delta','delta':{{'type':'text_delta','text':text}}}}}})
 {setup}
 for line in sys.stdin:
@@ -202,10 +203,15 @@ for line in sys.stdin:
   request=frame['request']; sub=request['subtype']; response={{}}
   if sub=='initialize': response={{'models':[{{'value':name,'supportsEffort':True,'supportedEffortLevels':['low','medium','high','max']}} for name in ['opus','haiku','fixture-claude']]}}
   elif sub=='get_settings': response={{'applied':{{'model':model,'effort':effort}}}}
+  elif sub=='get_usage':
+   if globals().get('stopped'): emit({{'type':'system','subtype':'task_notification','session_id':session}}); report()
+   response={{'session':{{'total_cost_usd':globals().get('total',0)}}}}
   elif sub=='set_model': model=request['model']
   elif sub=='apply_flag_settings': effort=request['settings']['effortLevel']
   elif sub=='set_permission_mode': response={{'mode':'default' if request['mode']=='manual' else request['mode']}}
-  elif sub=='get_context_usage': response=json.loads(root.joinpath('provider-context.json').read_text()) if root.joinpath('provider-context.json').exists() else {{'totalTokens':123,'maxTokens':1000,'percentage':12.3,'model':model,'categories':[]}}
+  elif sub=='get_context_usage':
+   if root.joinpath('late-report').exists(): root.joinpath('late-report').unlink(); report()
+   response=json.loads(root.joinpath('provider-context.json').read_text()) if root.joinpath('provider-context.json').exists() else {{'totalTokens':123,'maxTokens':1000,'percentage':12.3,'model':model,'categories':[]}}
   emit({{'type':'control_response','response':{{'subtype':'success','request_id':frame['request_id'],'response':response}}}})
   if sub=='interrupt': result(True)
  {body}
@@ -2004,6 +2010,75 @@ fn claude_session_reopens_after_a_bad_turn_in_the_mode_it_was_closed_in() {
         let done=claude_receive_until(&mut reader,|f|f["event"]["type"]=="turn_done");assert_eq!(done["event"]["data"]["is_error"],false,"{done}");
         send(&mut socket,json!({"type":"call","id":7,"method":"stop","params":{}}));claude_receive_until(&mut reader,|f|f["id"]==7);wait_until(||process.exited());
     }
+}
+
+/// The daemon is killed in the middle of a turn. Claude must not go on alone,
+/// and the session opens again with what the turn had cost until then.
+#[test]
+fn a_killed_daemon_takes_claude_with_it_and_the_session_can_be_reopened() { reopen_after_a_kill(true); }
+/// Nothing was charged yet, so the limit has no earlier sum to compare with.
+#[test]
+fn the_cost_of_a_first_turn_that_was_killed_is_charged() { reopen_after_a_kill(false); }
+fn reopen_after_a_kill(first: bool) {
+    let spent=if first {0.35} else {0.25};
+    let dir=tempfile::tempdir().unwrap();fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.path().join("provider-context.json"),json!({"totalTokens":123,"maxTokens":1_000_000,"model":"opus"}).to_string()).unwrap();
+    let script=dir.path().join("claude-orphan.py");
+    // Like Claude Code 2.1.346: a host that is gone does not stop the turn, and
+    // SIGTERM saves the sum that the next process starts from.
+    claude_fixture(&script,r#"saved=root.joinpath('total')
+total=float(saved.read_text()) if '--resume' in args and saved.exists() else 0.0
+stopped='--resume' in args
+def end(*_): saved.write_text(str(total)); os._exit(0)
+signal.signal(signal.SIGTERM,end)
+root.joinpath('cli.pid').write_text(str(os.getpid()))"#,r#"if frame['type']=='user':
+  emit({'type':'system','subtype':'init','session_id':session,'model':model})
+  task=frame['message']['content']
+  total+=.25 if task=='long' else .1
+  delta('reply to '+task+'. ')
+  while task=='long': time.sleep(.05)
+  result(False,total)
+"#);
+    let mut process=Process::start_claude_with_budget(dir.path(),&script,Some("1.0"));
+    let (mut reader,mut socket)=process.connect();receive(&mut reader);send(&mut socket,json!({"type":"attach","cursor":null}));
+    if first {
+        send(&mut socket,json!({"type":"prompt","id":1,"text":"first"}));
+        assert_eq!(claude_receive_until(&mut reader,|f|f["event"]["type"]=="turn_done")["event"]["data"]["cost_usd"],0.1);
+    }
+    send(&mut socket,json!({"type":"prompt","id":2,"text":"long"}));
+    claude_receive_until(&mut reader,|f|f["event"]["type"]=="text_delta");
+    let cli:i32=fs::read_to_string(dir.path().join("cli.pid")).unwrap().parse().unwrap();
+    process.child.kill().unwrap();process.child.wait().unwrap();
+    assert!(process.registry.exists(),"a killed daemon cannot remove its entry");
+    let transcript=native_transcript(dir.path(),&format!("{CLAUDE_SESSION}.jsonl"));
+    fs::OpenOptions::new().append(true).open(&transcript).unwrap().write_all(br#"{"type":"assist"#).unwrap();
+
+    let mut child=daemon_command().args(["--runtime-dir",dir.path().to_str().unwrap(),"--cwd",dir.path().to_str().unwrap(),"--session-id",CLAUDE_SESSION,"--engine","claude","--claude-bin",script.to_str().unwrap(),"--resume","true","--linger","10"])
+        .env("DOXA_HOME",dir.path().join("home")).env("DOXA_SESSION_BUDGET_USD","1.0").stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let registry=process.registry.clone();
+    wait_until_with_timeout(Duration::from_secs(20),||child.try_wait().unwrap().is_some()
+        || fs::read(&registry).ok().and_then(|raw|serde_json::from_slice::<Value>(&raw).ok()).is_some_and(|entry|entry["pid"]==child.id()));
+    if child.try_wait().unwrap().is_some() {let mut error=String::new();child.stderr.take().unwrap().read_to_string(&mut error).unwrap();panic!("not reopened: {error}");}
+    assert_ne!(unsafe{libc::kill(cli,0)},0,"the old Claude process still runs");
+    let mut process=Process{child,registry,socket:PathBuf::new()};process.socket=process.entry()["daemon_socket"].as_str().unwrap().into();
+    let (mut reader,mut socket)=process.connect();receive(&mut reader);send(&mut socket,json!({"type":"attach","cursor":null}));
+    send(&mut socket,json!({"type":"prompt","id":3,"text":"next"}));
+    let refused=claude_receive_until(&mut reader,|f|f["event"]["type"]=="turn_refused")["event"]["data"].clone();
+    assert!(refused["message"].as_str().unwrap().contains(&format!("${spent:.4} of $1.00. Enter /usage accept")),"{refused}");
+    send(&mut socket,json!({"type":"call","id":4,"method":"accept_unknown_spend","params":{}}));
+    let accepted=claude_receive_until(&mut reader,|f|f["id"]==4);assert_eq!((&accepted["ok"],&accepted["spent_usd"]),(&json!(true),&json!(spent)),"{accepted}");
+    // Claude reports an earlier turn while DOXA still prepares this one.
+    fs::write(dir.path().join("late-report"),"").unwrap();
+    send(&mut socket,json!({"type":"prompt","id":5,"text":"next"}));
+    assert_eq!(claude_receive_until(&mut reader,|f|matches!(f["event"]["type"].as_str(),Some("text_delta"|"turn_done")))["event"]["data"]["text"],"reply to next. ","an older report must not end this turn");
+    let done=claude_receive_until(&mut reader,|f|f["event"]["type"]=="turn_done")["event"]["data"].clone();
+    assert!(!dir.path().join("late-report").exists());
+    assert!((done["cost_usd"].as_f64().unwrap()-0.1).abs()<1e-9&&done["background_cost_usd"]==0.0&&done["is_error"]==false,"only this turn is charged: {done}");
+    send(&mut socket,json!({"type":"call","id":6,"method":"stop","params":{}}));claude_receive_until(&mut reader,|f|f["id"]==6);wait_until(||process.exited());
+    let rows=fs::read_to_string(&transcript).unwrap().lines().map(|line|serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>();
+    let prompts=rows.iter().filter(|row|row["type"]=="user").map(|row|row["message"]["content"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(prompts,if first {vec!["first","long","next"]} else {vec!["long","next"]});
+    assert_eq!(rows.iter().filter(|row|row["subtype"]==doxa_transcript::CUT_OFF_TURN).count(),1,"{rows:?}");
 }
 
 #[test]

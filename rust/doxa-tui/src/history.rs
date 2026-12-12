@@ -496,7 +496,13 @@ fn resume_plan_in(entry: &OfflineSession, expected_root: &Path, claude_root: &Pa
             || !state["thread_id"].as_str().is_some_and(valid_codex_thread_id) {
             return Err("Codex thread record does not match this session");
         }
-        if state.get("turn_incomplete") != Some(&Value::Bool(false)) {
+        if engine == Engine::Claude && state["halted"].is_string() {
+            return Err("DOXA stopped this session during a turn because it could not continue safely");
+        }
+        // The daemon closes a Claude turn that was cut off. Claude's own log
+        // still has it, so the conversation goes on.
+        let cut_off = engine == Engine::Claude && state["turn_incomplete"] == true;
+        if !cut_off && state.get("turn_incomplete") != Some(&Value::Bool(false)) {
             // Only a known static category may explain an incomplete saved
             // session. Stored provider prose cannot become an operator notice.
             if engine == Engine::Codex {
@@ -578,6 +584,7 @@ struct Turn {
     tool_names: std::collections::HashMap<String, String>,
     codex_results: std::collections::HashMap<String, usize>,
     codex_details: std::collections::HashMap<String, String>,
+    cut_off: bool,
 }
 
 fn tool_detail(value: &Value) -> String {
@@ -718,6 +725,10 @@ pub fn render(snapshot: &TranscriptSnapshot) -> String {
             }
             continue;
         }
+        if kind == "system" && record["subtype"] == doxa_transcript::CUT_OFF_TURN {
+            if let Some(turn) = turns.last_mut() { turn.cut_off = true; }
+            continue;
+        }
         // A subagent's prompt and prose are neither the user's nor the
         // session's. Its tool calls stay, as in the live view.
         let subagent = record["parent_tool_use_id"].is_string();
@@ -825,6 +836,9 @@ pub fn render(snapshot: &TranscriptSnapshot) -> String {
             out.push_str(&format!("{tool}\n\n"));
         }
         if turn.tools.len() > 60 { out.push_str("[Additional tools omitted from this view]\n\n"); }
+        if turn.cut_off {
+            out.push_str("[DOXA ended during this turn. The end of the answer may be missing here; Claude may still know it.]\n\n");
+        }
     }
     if !peer_cards.is_empty() {
         append_text(&mut out, "**Recovered peer history (original transcript placement unavailable):**");
@@ -854,6 +868,18 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::process::Command;
+
+    #[test]
+    fn restored_view_says_where_a_turn_was_cut_off() {
+        let rows = [serde_json::json!({"type":"user","message":{"content":"long task"}}),
+            serde_json::json!({"type":"system","subtype":doxa_transcript::CUT_OFF_TURN}),
+            serde_json::json!({"type":"user","message":{"content":"go on"}})];
+        let bytes = rows.iter().map(|row| format!("{row}\n")).collect::<String>().into_bytes();
+        let view = render(&TranscriptSnapshot { bytes, ..TranscriptSnapshot::default() });
+        let at = |text: &str| view.find(text).unwrap_or_else(|| panic!("{text} is missing: {view}"));
+        assert!(at("long task") < at("DOXA ended during this turn") && at("DOXA ended during this turn") < at("go on"));
+        assert_eq!(view.matches("DOXA ended during this turn").count(), 1);
+    }
 
     #[test]
     fn restored_view_keeps_subagent_prose_out_of_the_conversation() {
@@ -1181,6 +1207,17 @@ for line in sys.stdin:
         assert_eq!(plan.resume.as_deref(), Some("saved-1"));
         assert_eq!(plan.model.as_deref(), Some("claude-test"));
         let checkpoint=root.join("project/saved-1.codex.json");
+        // A turn that was cut off does not lock the session. One that DOXA
+        // stopped for safety stays closed.
+        let mut cut_off = state.clone();
+        cut_off["turn_incomplete"] = serde_json::json!(true);
+        fs::write(&checkpoint, cut_off.to_string()).unwrap();
+        assert_eq!(resume_fixture(&entry, &script, &root, &cli).unwrap().engine, Engine::Claude);
+        cut_off["halted"] = serde_json::json!("LORE scrub failed; Claude data withheld");
+        fs::write(&checkpoint, cut_off.to_string()).unwrap();
+        assert_eq!(resume_fixture(&entry, &script, &root, &cli).unwrap_err(),
+            "DOXA stopped this session during a turn because it could not continue safely");
+        fs::write(&checkpoint, state.to_string()).unwrap();
         let mut state:Value=serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
         state["thread_id"]=serde_json::json!("fresh-provider");fs::write(&checkpoint,state.to_string()).unwrap();
         fs::write(cli.join("encoded-cwd/fresh-provider.jsonl"),b"owned provider history\n").unwrap();

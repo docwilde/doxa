@@ -78,7 +78,7 @@ fn command_target(command:&crate::bridge::WorkerCommand)->Option<&str>{
         Launch(..)=>None,
         Attach(id,..)|AttachRuntime(id,..)|Prompt(id,..)|PromptAttachments(id,..)|Answer(id,..)|Peers(id)|Message(id,..)|Models(id)
         |SetModel(id,..)|SetEffort(id,..)|SetPermissionMode(id,..)|SetIsolation(id,..)|Branch(id,..)
-        |QueueList(id)|ContextDetail(id)|RemoteHistory(id,..)|QueueCancel(id,..)|StopTask(id,..)|TaskOutput(id,..)|Status(id)|RefreshBilling(id)|Stop(id)
+        |QueueList(id)|ContextDetail(id)|RemoteHistory(id,..)|QueueCancel(id,..)|StopTask(id,..)|AcceptUnknownSpend(id)|TaskOutput(id,..)|Status(id)|RefreshBilling(id)|Stop(id)
         |FinalizeForClear(id)=>Some(id),
     }
 }

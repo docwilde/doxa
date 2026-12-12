@@ -196,6 +196,9 @@ pub trait Host: Send + Sync + 'static {
     fn background_tasks(&self) -> Option<Value> { None }
     /// Provider-verified billing snapshot; None means unknown.
     fn billing_snapshot(&self) -> Option<Value> { None }
+    /// What the provider conversation had cost in total when this host opened
+    /// it, with the conversation's ID. None when the provider cannot tell.
+    fn opening_cost(&self) -> Option<(String, f64)> { None }
     /// Effective session memory policy, distinct from required secret scrubbing.
     fn lore_enabled(&self) -> Option<bool> { None }
     /// Display metadata asserted by this connected provider; never credentials.

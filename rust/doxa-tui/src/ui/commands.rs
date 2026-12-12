@@ -147,7 +147,7 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
     CommandHelp { kind: LocalCommand::Branch, name: "/branch", form: "/branch [name]", summary: "Switch base branch", support: "local · active session" },
     CommandHelp { kind: LocalCommand::Mode, name: "/mode", form: "/mode [name]", summary: "Permission mode", support: "local · reported choices or new-session form" },
     CommandHelp { kind: LocalCommand::Effort, name: "/effort", form: "/effort [name]", summary: "Reasoning effort", support: "local · authoritative per-model effort choices" },
-    CommandHelp { kind: LocalCommand::Usage, name: "/usage", form: "/usage", summary: "Session usage", support: "local · reported totals only" },
+    CommandHelp { kind: LocalCommand::Usage, name: "/usage", form: "/usage [accept]", summary: "Session usage", support: "local · reported totals only · accept goes on after a turn of unknown cost" },
     CommandHelp { kind: LocalCommand::Context, name: "/context", form: "/context", summary: "Context window", support: "local · official telemetry and reported context details" },
     CommandHelp { kind: LocalCommand::Queue, name: "/queue", form: "/queue", summary: "Queued prompts", support: "local · cancel selected item with X" },
     CommandHelp { kind: LocalCommand::Tasks, name: "/tasks", form: "/tasks", summary: "Subagents and background commands", support: "local · stop selected task with X · Claude sessions" },
@@ -863,6 +863,14 @@ impl App {
             }
             LocalCommand::Clear => {
                 self.local_clear(args);
+                true
+            }
+            LocalCommand::Usage if args.trim() == "accept" => {
+                if let Some(id) = self.groups[self.active_group].active_id() {
+                    self.pending_queue_commands.push(crate::bridge::WorkerCommand::AcceptUnknownSpend(id.to_owned()));
+                    self.input.clear();
+                    self.input_cursor = 0;
+                } else { self.notice = "Open a session first".into(); }
                 true
             }
             LocalCommand::Usage | LocalCommand::Context => {

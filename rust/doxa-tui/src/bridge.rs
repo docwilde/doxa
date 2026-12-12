@@ -43,6 +43,8 @@ pub enum WorkerCommand {
     RemoteHistory(String, u64),
     QueueCancel(String, String),
     StopTask(String, String),
+    /// Go on although the cost of a turn that was cut off is unknown.
+    AcceptUnknownSpend(String),
     /// Session, task and the position reached so far.
     TaskOutput(String, String, u64),
     Status(String),
@@ -270,7 +272,7 @@ pub(crate) fn connect_sessions_inner(sessions:&[Session],readonly_restore:bool)-
                 | WorkerCommand::Models(id) | WorkerCommand::SetModel(id, _) | WorkerCommand::SetEffort(id, _)
                 | WorkerCommand::SetPermissionMode(id, _) | WorkerCommand::SetIsolation(id, _) | WorkerCommand::QueueList(id) | WorkerCommand::ContextDetail(id) | WorkerCommand::Status(id)
                 | WorkerCommand::Branch(id, _) | WorkerCommand::RefreshBilling(id)
-                | WorkerCommand::TaskOutput(id, _, _) | WorkerCommand::StopTask(id, _) | WorkerCommand::QueueCancel(id, _) | WorkerCommand::RemoteHistory(id,_) => id,
+                | WorkerCommand::TaskOutput(id, _, _) | WorkerCommand::StopTask(id, _) | WorkerCommand::AcceptUnknownSpend(id) | WorkerCommand::QueueCancel(id, _) | WorkerCommand::RemoteHistory(id,_) => id,
                 WorkerCommand::Message(id, _, _) | WorkerCommand::Stop(id)
                 | WorkerCommand::FinalizeForClear(id) => id,
                 WorkerCommand::Launch(_, _, _) | WorkerCommand::Attach(_, _) | WorkerCommand::AttachRuntime(_,_,_) => unreachable!(),
@@ -332,6 +334,7 @@ pub(crate) fn rejection_frame(command: WorkerCommand, message: &str) -> WorkerFr
         WorkerCommand::Status(session_id) | WorkerCommand::RefreshBilling(session_id) => WorkerFrame::TelemetryUnavailable { session_id },
         WorkerCommand::QueueCancel(id, queue_id) => command_frame(id, CommandResult::QueueCancel { status, queue_id }),
         WorkerCommand::StopTask(id, task_id) => command_frame(id, CommandResult::StopTask { status, task_id }),
+        WorkerCommand::AcceptUnknownSpend(id) => command_frame(id, CommandResult::AcceptUnknownSpend { status }),
         WorkerCommand::TaskOutput(id, task_id, _) => command_frame(id, CommandResult::TaskOutput { status, task_id, output: Value::Null }),
         WorkerCommand::Stop(id) => command_frame(id, CommandResult::Stop { status, for_clear: false }),
         WorkerCommand::FinalizeForClear(id) => command_frame(id, CommandResult::Stop { status, for_clear: true }),
@@ -685,6 +688,17 @@ fn worker_loop(
                     }
                     let status = match &result { Ok(reply) => ReplyStatus::from_wire(reply), Err(error) => ReplyStatus::failed(error.to_string()) };
                     if frames.send(command_frame(id, CommandResult::StopTask { status, task_id })).is_err() || closed { return; }
+                }
+                Ok(WorkerCommand::AcceptUnknownSpend(id)) => {
+                    let result = if id == session_id { client.call("accept_unknown_spend", Map::new()) }
+                        else { Err(TransportError::Malformed("spending target is not attached")) };
+                    cursor.store(client.cursor, Ordering::Relaxed);
+                    let closed = matches!(result, Err(TransportError::Closed));
+                    if closed {
+                        if let Some(guard) = roster_guard { revoke(guard); }
+                    }
+                    let status = match &result { Ok(reply) => ReplyStatus::from_wire(reply), Err(error) => ReplyStatus::failed(error.to_string()) };
+                    if frames.send(command_frame(id, CommandResult::AcceptUnknownSpend { status })).is_err() || closed { return; }
                 }
                 Ok(WorkerCommand::QueueCancel(id, queue_id)) => {
                     let result = if id == session_id {

@@ -354,13 +354,16 @@ fn saved_budget(session_id: &str) -> io::Result<Option<f64>> {
         return Err(invalid("untrusted resume budget journal"));
     }
     let mut bytes = Vec::new(); file.take(65537).read_to_end(&mut bytes)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    if value["version"] != 1 || value["identity"]["session_id"] != session_id || value["unknown"] != false {
-        return Err(invalid("resume spend accounting is unavailable or unknown"));
+    saved_ceiling(&serde_json::from_slice(&bytes)?, session_id).map(Some)
+}
+/// The session also opens when a cost is unknown: the daemon then refuses every
+/// prompt until the user has accepted it.
+fn saved_ceiling(journal: &serde_json::Value, session_id: &str) -> io::Result<f64> {
+    if journal["version"] != 1 || journal["identity"]["session_id"] != session_id || !journal["unknown"].is_boolean() {
+        return Err(invalid("resume spend accounting is unavailable"));
     }
-    let ceiling = value["identity"]["ceiling_usd"].as_f64().filter(|value| value.is_finite() && *value > 0.0)
-        .ok_or_else(|| invalid("invalid saved resume budget"))?;
-    Ok(Some(ceiling))
+    journal["identity"]["ceiling_usd"].as_f64().filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| invalid("invalid saved resume budget"))
 }
 
 fn saved_account_turn_limit(session_id:&str)->io::Result<Option<u64>>{
@@ -855,6 +858,17 @@ pub fn stop(session: &Session) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_session_with_an_unknown_cost_reopens_under_its_old_limit() {
+        let journal = |unknown: serde_json::Value| serde_json::json!({"version":1,"unknown":unknown,
+            "identity":{"session_id":"saved-1","ceiling_usd":2.5}});
+        for unknown in [true, false] {
+            assert_eq!(saved_ceiling(&journal(unknown.into()), "saved-1").unwrap(), 2.5);
+        }
+        assert!(saved_ceiling(&journal(serde_json::Value::Null), "saved-1").is_err());
+        assert!(saved_ceiling(&journal(true.into()), "other").is_err());
+    }
+
     #[test]
     fn account_history_preserves_limit_and_refuses_lost_or_unsettled_records(){
         if std::env::var("DOXA_ACCOUNT_HISTORY_TEST").as_deref()!=Ok("1"){

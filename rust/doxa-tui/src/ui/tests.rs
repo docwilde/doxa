@@ -4600,6 +4600,29 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn an_unknown_cost_is_accepted_only_by_its_own_command() {
+        let mut app = App::default();
+        app.handle(Event::Resize(100, 32));
+        app.apply_daemon_frame(&json!({"type":"hello","session_id":"s","engine":"claude"}));
+        app.groups[0].tabs = vec!["s".into()];
+        app.groups[0].active = 0;
+        let mut enter = |app: &mut App, text: &str| {
+            app.input = text.into();
+            app.input_cursor = app.input.len();
+            app.handle(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        };
+        enter(&mut app, "/usage yes");
+        assert!(app.pending_queue_commands.is_empty());
+        enter(&mut app, "/usage accept");
+        assert!(matches!(app.pending_queue_commands.pop(), Some(crate::bridge::WorkerCommand::AcceptUnknownSpend(id)) if id == "s"));
+        assert!(app.input.is_empty());
+        app.apply_daemon_frame(&json!({"type":"accept_unknown_spend_reply","session_id":"s","ok":true}));
+        assert!(app.notice.contains("accepted"), "{}", app.notice);
+        app.apply_daemon_frame(&json!({"type":"accept_unknown_spend_reply","session_id":"s","ok":false,"error":"No cost is missing in this session"}));
+        assert!(app.notice.contains("No cost is missing"), "{}", app.notice);
+    }
+
+    #[test]
     fn usage_and_context_open_inline_with_only_measured_session_values() {
         let mut app = App::default();
         app.rail_visible = false;

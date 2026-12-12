@@ -381,6 +381,11 @@ impl App {
             }
             "task_output_reply" => self.task_output_reply(&frame),
             "stop_task_reply" => self.stop_task_reply(&frame),
+            "accept_unknown_spend_reply" => {
+                self.notice = if frame["ok"] == true { "The missing cost is accepted. The spending limit counts on from here".into() }
+                    else { format!("Not accepted · {}", safe_label(frame["error"].as_str().unwrap_or("daemon refused"))) };
+                true
+            }
             "queue_cancel_reply" => {
                 let Some(id) = frame["session_id"].as_str() else {
                     return false;

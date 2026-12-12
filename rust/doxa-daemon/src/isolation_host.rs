@@ -108,6 +108,7 @@ impl Host for IsolationHost {
     fn set_provider_event_handler(&self,handler:doxa_runtime::ProviderEventHandler)->bool{self.inner.set_provider_event_handler(handler)}
     fn background_tasks(&self)->Option<Value>{self.inner.background_tasks()}
     fn billing_snapshot(&self)->Option<Value>{self.inner.billing_snapshot()}
+    fn opening_cost(&self)->Option<(String,f64)>{self.inner.opening_cost()}
     fn lore_enabled(&self)->Option<bool>{self.inner.lore_enabled()}
     fn account_snapshot(&self)->Option<Value>{self.inner.account_snapshot()}
     fn lore_status(&self)->Option<Value>{self.inner.lore_status()}

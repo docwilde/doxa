@@ -5,6 +5,30 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.102 — 2026-12-13
+
+**Sessions after a killed daemon**
+
+- Stop Claude Code and its commands when the DOXA daemon is killed. Claude used to finish the turn alone and run commands that nobody could approve.
+- Reopen a Claude session whose daemon was killed during a turn. The tab marks the turn as cut off.
+- Remove the registry entry of a killed daemon when its session reopens. Until the next login it kept that session closed, on every engine.
+
+**Spending**
+
+- Count from the sum a reopened Claude session starts with. Closing a session with a background command running charged all its earlier turns again.
+- Charge nothing for a prompt that never reached Claude. Esc at the wrong moment made the cost unknown and blocked the session for good.
+- Go on after a turn of unknown cost with **`/usage accept`**. What had finished of that turn is charged, and the ceiling stays.
+
+**Startup**
+
+- Keep what Claude sends while DOXA sets up a reopened session. A report about a stopped command could make reopening fail or end your next turn early.
+
+**Not covered**
+
+- The end of an answer that was cut off is missing from DOXA's transcript. Claude's own log may still have it.
+- Codex and Antigravity sessions still refuse to reopen after such a turn.
+- In Docker, Claude is stopped at once with the daemon. A command it had started in the background may go on inside the container.
+
 ## 2.0.0-beta.101 — 2026-12-13
 
 **Claude sessions**
