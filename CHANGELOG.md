@@ -5,6 +5,33 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.101 — 2026-12-13
+
+**Claude sessions**
+
+- Reopen a session whose last turn failed, was interrupted or lost the CLI. DOXA refused it with **`durable transcript boundary changed`**.
+- Save what a background subagent sends after the turn, and the start of an answer that broke off. Closing the session lost both.
+- Reopen a session in the permission mode it was closed in. One switched from auto to manual could come back in auto.
+
+**Updates and answers**
+
+- Keep **`/compact`** and the closing LORE review working on Linux when DOXA is updated under an open session. Restart sessions from older versions once.
+- Let no stray quote or key marker in an answer end the turn. Text behind an open quote appears once the quote closes or the paragraph ends.
+- Pin **LORE 0.62.41**: its Claude Code compaction review runs in the background, and sync pulls histories over 128 MiB.
+
+**Approvals and spending**
+
+- Deny a request over 48 KB and tell Claude why, as **`Request denied by DOXA`**. It could not be answered and blocked the turn's other requests.
+- Count what each Claude turn cost. DOXA added up Claude's running totals, so **`session_budget_usd`** stopped sessions too early.
+
+**Secrets**
+
+- Scrub a background command's output as one text. A secret printed in two parts could appear in the task's tab.
+
+**Not covered**
+
+- A session whose daemon was killed during a turn still cannot be reopened.
+
 ## 2.0.0-beta.100 — 2026-12-12
 
 **Tool calls**

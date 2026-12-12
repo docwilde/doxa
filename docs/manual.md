@@ -1741,7 +1741,9 @@ Two things it does not do, both on purpose:
 
 - **It bounds starting a turn, not a turn in flight.** A turn already
   running is never interrupted, so a session can exceed its ceiling by
-  the price of the one turn that crosses it.
+  the price of the one turn that crosses it. A turn Claude starts itself
+  after background work is stopped at once. What it cost until then counts
+  with your next prompt.
 - **It cannot be enforced on a model nobody has priced.** See below.
 
 #### On an engine that reports no dollars
