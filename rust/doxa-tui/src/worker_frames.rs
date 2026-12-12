@@ -153,6 +153,10 @@ pub enum CommandResult {
         status: ReplyStatus,
         queue_id: String,
     },
+    StopTask {
+        status: ReplyStatus,
+        task_id: String,
+    },
     Answer {
         request_id: String,
         ok: bool,
@@ -324,6 +328,9 @@ impl CommandResult {
                 ("context_detail", status, json!({"detail":detail}))
             }
             Self::QueueList { status, rows } => ("queue_list_reply", status, json!({"rows":rows})),
+            Self::StopTask { status, task_id } => {
+                ("stop_task_reply", status, json!({"task_id":task_id}))
+            }
             Self::QueueCancel { status, queue_id } => {
                 ("queue_cancel_reply", status, json!({"queue_id":queue_id}))
             }

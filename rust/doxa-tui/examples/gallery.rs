@@ -376,6 +376,39 @@ fn scene(name: &str) -> App {
                 "text":"Review **bounds** and **reconnect** checks next.\n\n- Keep the parser API stable\n- Explain remaining errors"}));
             app.notice = "Fixture · queued user prompt · same Markdown and stripe as ordinary prompts".into();
         }
+        "background-tasks" | "task-list" => {
+            let id = "demo-claude-02";
+            app.groups[0].tabs = vec![id.into(), "demo-codex-01".into()];
+            app.rail_width = 34;
+            app.sessions.iter_mut().for_each(|session| session.transcript.clear());
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+            event(&mut app,id,"turn_started",json!({"prompt":"Check the parser in the background and tell me what you find."}));
+            event(&mut app,id,"text_delta",json!({"text":
+                "Two agents are reading the parser and a test run is going. I will report when they finish."}));
+            event(&mut app,id,"turn_done",json!({"is_error":false}));
+            event(&mut app,id,"background_tasks",json!({"running":4,"omitted":0,"tasks":[
+                {"id":"a1","parent_id":null,"kind":"agent","title":"Map parser errors","agent_type":"Explore",
+                    "activity":"Reading src/parser.rs","summary":"","status":"running","background":true,
+                    "started_at":now-134_000,"ended_at":null,"total_tokens":18_420,"tool_uses":9},
+                {"id":"a2","parent_id":"a1","kind":"agent","title":"Trace callers","agent_type":"Explore",
+                    "activity":"Searching for parse(","summary":"","status":"running","background":true,
+                    "started_at":now-41_000,"ended_at":null,"total_tokens":6_180,"tool_uses":3},
+                {"id":"a3","parent_id":null,"kind":"agent","title":"Review reconnect tests","agent_type":"general-purpose",
+                    "activity":"Running cargo test reconnect","summary":"","status":"running","background":true,
+                    "started_at":now-97_000,"ended_at":null,"total_tokens":12_900,"tool_uses":6},
+                {"id":"b1","parent_id":null,"kind":"shell","title":"cargo test --locked","agent_type":"",
+                    "activity":"","summary":"","status":"running","background":true,
+                    "started_at":now-88_000,"ended_at":null,"total_tokens":null,"tool_uses":null},
+                {"id":"b0","parent_id":null,"kind":"shell","title":"cargo build --locked","agent_type":"",
+                    "activity":"","summary":"Build finished without warnings","status":"completed","background":true,
+                    "started_at":now-200_000,"ended_at":now-140_000,"total_tokens":null,"tool_uses":null}]}));
+            if name == "task-list" {
+                app.input = "/tasks".into();
+                key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            }
+            app.notice = "Fixture · synthetic subagents and commands · no provider".into();
+        }
         "peer-messages" | "peer-expanded" => {
             app.groups[0].tabs = vec!["demo-claude-02".into()];
             app.sessions.iter_mut().for_each(|session| session.transcript.clear());
@@ -642,7 +675,7 @@ fn main() {
     let name = std::env::args().nth(1).expect("scene name");
     let (width,height) = match name.as_str() {
         "welcome" => (72,18),
-        "hero" | "triage" | "pane-triage" | "project-label" | "image-preview" | "isolation" | "repo-picker" | "claude-session" | "tool-activity" | "tool-expanded" | "tool-entries" | "restored-tool" | "processing" | "reasoning" | "commands" | "help" | "settings" | "settings-router" | "settings-mcp" | "glm-account" | "setup-docker" | "context" | "usage-quota" | "routing-status" | "queued-prompts" | "peer-messages" | "peer-expanded" | "needs-input" | "permissions" | "permission-request" | "effort" | "history" | "queue" | "beliefs" | "belief-hover" | "memory" | "memory-management" | "memory-change" | "fleet-review" | "fleet-dependency" | "fleet-view" | "fleet-release-review" | "codegraph" => (126,31),
+        "hero" | "triage" | "pane-triage" | "project-label" | "image-preview" | "isolation" | "repo-picker" | "claude-session" | "tool-activity" | "tool-expanded" | "tool-entries" | "restored-tool" | "processing" | "reasoning" | "commands" | "help" | "settings" | "settings-router" | "settings-mcp" | "glm-account" | "setup-docker" | "context" | "usage-quota" | "routing-status" | "queued-prompts" | "background-tasks" | "task-list" | "peer-messages" | "peer-expanded" | "needs-input" | "permissions" | "permission-request" | "effort" | "history" | "queue" | "beliefs" | "belief-hover" | "memory" | "memory-management" | "memory-change" | "fleet-review" | "fleet-dependency" | "fleet-view" | "fleet-release-review" | "codegraph" => (126,31),
         _ => panic!("unknown scene"),
     };
     if std::env::args().nth(2).as_deref()==Some("--terminal") {

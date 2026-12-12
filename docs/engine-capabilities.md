@@ -21,6 +21,7 @@ DOXA keeps one engine per session. The model picker shows choices reported by or
 | Model change | Idle session, verified against CLI settings | Next turn on same thread | Idle session, catalog choice | Idle session, catalog choice | Idle `/model auto` or exact configured target ID |
 | Reasoning effort | Reported choices | Reported choices | Model-dependent | Model-dependent | Fixed per configured target; effective effort in route status |
 | Tool permissions | Provider controls plus DOXA peer/LORE review | On-request, auto, or full-access; full-access admits built-in peer tools | DOXA peer/LORE review | DOXA peer/LORE review | Native manual/default or explicit idle Auto; target-specific DOXA reviews |
+| Background tasks | Subagents and commands [listed and stoppable](../rust/README.md#background-tasks) | Not reported | Not available | Not available | Not reported |
 | Compaction | LORE review before provider compaction | Trusted `PreCompact` review in private build | Reviewed summary checkpoint | Reviewed summary checkpoint | Reviewed API summary; CLI summary target refused, originals retained |
 | Prompt files | Images and UTF-8 text | Images and UTF-8 text | UTF-8 text; images on `deepseek-flash` | UTF-8 text; images refused (per-image charge unpublished) | UTF-8 text; images only to image-capable API targets |
 

@@ -718,6 +718,17 @@ impl PeerHost {
 }
 
 impl Host for PeerHost {
+    fn set_provider_event_handler(&self, handler: doxa_runtime::ProviderEventHandler) -> bool { self.inner.set_provider_event_handler(handler) }
+    fn background_tasks(&self) -> Option<Value> { self.inner.background_tasks() }
+    fn run_provider_turn(&self, events: std::sync::mpsc::Receiver<Value>, emit: &mut dyn FnMut(Value)) {
+        let mut evidence = self.tool_evidence.as_ref()
+            .map(|recorder| recorder.turn(&self.cwd, &self.session_id));
+        self.inner.run_provider_turn(events, &mut |event| {
+            if let Some(evidence) = evidence.as_mut() { evidence.observe(&event); }
+            emit(event);
+        });
+        if let Some(evidence) = evidence { evidence.finish(); }
+    }
     fn take_native_tool_audit(&self)->Option<Value>{self.inner.take_native_tool_audit()}
     fn supports_images(&self)->bool{self.inner.supports_images()}
     fn image_admission(&self)->Result<(),String>{self.inner.image_admission()}

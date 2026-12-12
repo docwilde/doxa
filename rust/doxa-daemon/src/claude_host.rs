@@ -1,7 +1,8 @@
 //! Native Claude Code host: one CLI owner, immediate stream events, exact control replies.
 use doxa_claude::{Cli, CliOptions, Error};
 use doxa_lore::{stream::StreamScrubber, LoreClient};
-use doxa_runtime::{Host, PeerToolHandler, PeerTurnOrigin};
+use crate::background_tasks::{valid_id, Change, TaskBook};
+use doxa_runtime::{Host, PeerToolHandler, PeerTurnOrigin, ProviderEvent, ProviderEventHandler};
 use doxa_transcript::TranscriptStore;
 use serde_json::{json, Value};
 use std::{
@@ -18,6 +19,7 @@ use std::{
 };
 const POLL: Duration = Duration::from_millis(20);
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const TASK_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 type Reply = Sender<Result<Value, String>>;
 enum Command {
     Prompt(String, Vec<doxa_input::Attachment>, Option<PeerTurnOrigin>, SyncSender<Value>, Reply),
@@ -52,8 +54,21 @@ struct Shared {
     depth: u32,
     parent: Option<String>,
     routed: bool,
+    /// Claude is running a turn it started itself. Written only by the broker.
+    provider_turn: AtomicBool,
+    provider_events: Mutex<Option<ProviderEventHandler>>,
+    background_tasks: Mutex<Value>,
 }
 impl Shared {
+    fn report(&self, event: ProviderEvent) -> bool {
+        let handler = self.provider_events.lock().unwrap().clone();
+        handler.is_some_and(|handler| handler(event))
+    }
+    fn publish_tasks(&self, tasks: &TaskBook) {
+        let snapshot = tasks.snapshot();
+        *self.background_tasks.lock().unwrap() = snapshot.clone();
+        self.report(ProviderEvent::Event(json!({"type":"background_tasks","data":snapshot})));
+    }
     fn fail(&self, reason: &'static str) {
         let mut first = self.failure_reason.lock().unwrap_or_else(|error| error.into_inner());
         first.get_or_insert(reason);
@@ -447,6 +462,9 @@ impl ClaudeHost {
             peer_allowed,
             depth,
             parent: parent.map(str::to_owned), routed: require_auth,
+            provider_turn: AtomicBool::new(false),
+            provider_events: Mutex::new(None),
+            background_tasks: Mutex::new(TaskBook::default().snapshot()),
         });
         if startup_cancel.is_some_and(|cancel|cancel.load(Ordering::Acquire)) { return Err("Claude startup cancelled".into()); }
         let mut cli = Cli::spawn(CliOptions {
@@ -564,7 +582,9 @@ impl ClaudeHost {
                 emit(done(&format!("Claude session unavailable: {reason}")));
                 return;
             }
-            if self.shared.active.swap(true, Ordering::AcqRel) {
+            // The broker holds this prompt until a turn Claude started itself ends.
+            if self.shared.active.swap(true, Ordering::AcqRel)
+                && !self.shared.provider_turn.load(Ordering::Acquire) {
                 emit(done("Claude turn already running"));
                 return;
             }
@@ -668,6 +688,13 @@ impl Host for ClaudeHost {
     fn prompt_with_peer_origin(&self, text: &str, origin: Option<&PeerTurnOrigin>, emit: &mut dyn FnMut(Value)) {
         self.prompt_impl(text, origin, emit);
     }
+    fn set_provider_event_handler(&self, handler: ProviderEventHandler) -> bool {
+        self.shared.provider_events.lock().unwrap().get_or_insert(handler);
+        true
+    }
+    fn background_tasks(&self) -> Option<Value> {
+        Some(self.shared.background_tasks.lock().unwrap().clone())
+    }
     fn peer_tools_ready(&self) -> bool {
         self.shared.peer_allowed && self.shared.peer.lock().unwrap().is_some()
     }
@@ -742,6 +769,14 @@ impl Host for ClaudeHost {
             "interrupt" => {
                 self.shared.cancelled.store(true, Ordering::Release);
                 self.rpc(method, params.clone())
+            }
+            "stop_task" => {
+                // Claude acknowledges unknown IDs too, so check before asking.
+                let id = params["task_id"].as_str().filter(|id| valid_id(id)).ok_or("Invalid background task")?;
+                let running = self.shared.background_tasks.lock().unwrap()["tasks"].as_array()
+                    .is_some_and(|tasks| tasks.iter().any(|task| task["id"] == id && task["status"] == "running"));
+                if !running { return Err("This task is no longer running".into()); }
+                self.rpc(method, json!({"task_id":id}))
             }
             "list_models" | "context_detail" | "answer_needs_input" => {
                 self.rpc(method, params.clone())
@@ -1289,7 +1324,35 @@ fn prepare_claude_resume(cli: &mut Cli, shared: &Shared, launch: &ClaudeLaunch,
     Ok(plan)
 }
 
-fn broker(mut cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch: Option<ClaudeLaunch>) {
+/// `init` opens every Claude turn, but only a request or output proves that a
+/// turn is really running.
+fn is_turn_output(frame: &Value) -> bool {
+    match frame["type"].as_str() {
+        Some("system") => frame["subtype"] == "status" && frame["status"] == "requesting",
+        Some("stream_event" | "assistant") => frame["parent_tool_use_id"].is_null(),
+        _ => false,
+    }
+}
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+/// Save records that arrived after the last turn, such as a background agent's
+/// messages, before the next turn resets the transcript framing.
+fn save_between_turns(durable: &mut DurableTurn, shared: &Shared) {
+    if !durable.records.is_empty() && durable.flush(shared, true).is_err() {
+        shared.fail("Claude durable transcript could not be finalized safely");
+    }
+    *durable = DurableTurn::default();
+}
+fn broker(cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch: Option<ClaudeLaunch>) {
+    let mut tasks = TaskBook::default();
+    run_broker(cli, commands, &shared, launch, &mut tasks);
+    // The CLI has exited and its tasks with it.
+    shared.provider_turn.store(false, Ordering::Release);
+    if tasks.clear() != Change::None { shared.publish_tasks(&tasks); }
+}
+fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, launch: Option<ClaudeLaunch>, tasks: &mut TaskBook) {
     let mut streams: Vec<StreamOutput> = Vec::new();
     let mut reasoning_progress = ReasoningProgress::default();
     let mut durable = DurableTurn::default();
@@ -1306,9 +1369,24 @@ fn broker(mut cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch
     let mut compact_permit = false;
     let mut terminal_context: Option<(String, Value, Instant)> = None;
     let (async_tx, async_rx) = mpsc::channel::<(String, Value)>();
+    // A CLI that has not been prompted yet cannot start a turn on its own.
+    let mut prompted = false;
+    let mut turn_announced = false;
+    let mut held: Option<Command> = None;
+    let mut task_change = Change::None;
+    let mut tasks_published: Option<Instant> = None;
     loop {
-        while let Ok(command) = commands.try_recv() {
+        cli.set_detached_work(tasks.any_running());
+        while let Some(command) = held.take_if(|_| !shared.provider_turn.load(Ordering::Acquire))
+            .or_else(|| commands.try_recv().ok()) {
             match command {
+                // Claude would merge a prompt into the turn it is running and
+                // answer both with one result, so wait for that turn to end.
+                Command::Prompt(text, images, peer_origin, sink, reply)
+                    if shared.provider_turn.load(Ordering::Acquire) => {
+                    let _ = reply.send(Ok(json!({})));
+                    held = Some(Command::Prompt(text, images, peer_origin, sink, reply));
+                }
                 Command::Close => {
                     stopping = true;
                     let _ = cli.control(json!({"subtype":"interrupt"}));
@@ -1318,9 +1396,10 @@ fn broker(mut cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch
                     }
                 }
                 Command::Prompt(text, images, peer_origin, sink, reply) => {
+                    shared.active.store(true, Ordering::Release);
                     streams.clear();
                     reasoning_progress = ReasoningProgress::default();
-                    durable = DurableTurn::default();
+                    save_between_turns(&mut durable, shared);
                     events = Some(sink);
                     overflow = false;
                     provider_failure = None;
@@ -1356,6 +1435,8 @@ fn broker(mut cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch
                             &events,
                             json!({"type":"turn_started","data":{"prompt":admitted.unwrap()}}),
                         );
+                        prompted = true;
+                        turn_announced = false;
                         let _ = reply.send(Ok(json!({})));
                     }
                 }
@@ -1381,6 +1462,8 @@ fn broker(mut cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch
                                 return Err("Claude isolation restart changed model or effort".into());
                             }
                             cli = fresh;
+                            prompted = false;
+                            task_change = task_change.max(tasks.clear());
                             Ok(json!({"reset":true}))
                         })();
                         if result.is_err() { shared.fail("Claude isolation transport restart failed"); }
@@ -1422,6 +1505,7 @@ fn broker(mut cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch
                         }
                         "list_models" => init_request(),
                         "context_detail" => json!({"subtype":"get_context_usage","detail":"full"}),
+                        "stop_task" => json!({"subtype":"stop_task","task_id":params["task_id"]}),
                         "interrupt" => {
                             turn_deadline = events
                                 .as_ref()
@@ -1495,6 +1579,12 @@ fn broker(mut cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch
             shared.active.store(false, Ordering::Release);
             return;
         }
+        if task_change == Change::State || task_change == Change::Progress
+            && tasks_published.is_none_or(|at| at.elapsed() >= TASK_PROGRESS_INTERVAL) {
+            shared.publish_tasks(tasks);
+            task_change = Change::None;
+            tasks_published = Some(Instant::now());
+        }
         let frame = match cli.recv(POLL) {
             Ok(v) => v,
             Err(Error::Timeout) => continue,
@@ -1538,6 +1628,41 @@ fn broker(mut cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch
                     done("Resumed Claude provider identity was not confirmed; output withheld"),
                 );
                 return;
+            }
+        }
+        // Claude starts a turn itself when background work finishes between
+        // turns. Give it the same lifecycle as a prompted turn.
+        if frame["type"] == "system" && frame["subtype"] == "init" {
+            turn_announced = true;
+            if let Some((_, data, _)) = terminal_context.take() {
+                finish_terminal(&mut events, shared, data);
+                turn_deadline = None;
+                compact_permit = false;
+                if stopping { return; }
+            }
+        }
+        if events.is_none() && prompted && turn_announced && !stopping
+            && !shared.provider_turn.load(Ordering::Acquire) && is_turn_output(&frame) {
+            turn_announced = false;
+            streams.clear();
+            reasoning_progress = ReasoningProgress::default();
+            save_between_turns(&mut durable, shared);
+            overflow = false;
+            provider_failure = None;
+            observed_model = None;
+            model_consistent = true;
+            // Order matters: a prompt that finds the session active checks
+            // provider_turn next to decide whether it may wait.
+            shared.provider_turn.store(true, Ordering::Release);
+            shared.active.store(true, Ordering::Release);
+            let (sink, turn) = mpsc::sync_channel(256);
+            if shared.report(ProviderEvent::Turn(turn)) {
+                events = Some(sink);
+                send_event(&events, json!({"type":"turn_started","data":{"provider_started":true,"task":tasks.latest_end()}}));
+            } else {
+                shared.report(ProviderEvent::Event(json!({"type":"provider_turn_refused","data":{"task":tasks.latest_end()}})));
+                let _ = cli.control(json!({"subtype":"interrupt"}));
+                turn_deadline = Some(Instant::now() + Duration::from_secs(5));
             }
         }
         if let Some(error) = provider_error(&frame, &shared) {
@@ -1687,6 +1812,7 @@ fn broker(mut cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch
                         }
                     }
                     "interrupt" => Ok(json!({})),
+                    "stop_task" => Ok(json!({"task_id":op.params["task_id"]})),
                     "context_detail" => context_detail(value, &shared),
                     _ => Err("Unsupported Claude reply".into()),
                 };
@@ -1819,6 +1945,8 @@ fn broker(mut cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch
                     );
                 }
             }
+            // Nobody owns output between turns. That is not an overflow.
+            Some("stream_event") if events.is_none() => {}
             Some("stream_event") => {
                 let event = &frame["event"];
                 // Provider content blocks have no guaranteed visible separator.
@@ -1934,6 +2062,7 @@ fn broker(mut cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch
                 }
             }
             Some("result") => {
+                task_change = task_change.max(tasks.turn_ended(now_ms()));
                 if durable.flush(&shared, true).is_err() {
                     shared.fail("Claude durable transcript could not be finalized safely");
                 }
@@ -2006,6 +2135,7 @@ fn broker(mut cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch
                         json!({"type":"compaction","data":{"reason":"Claude context compacted after canonical LORE review"}}),
                     );
                 }
+                task_change = task_change.max(tasks.observe(&frame, now_ms(), &|text| shared.scrub(text).ok()));
             }
             _ => {}
         }
@@ -2030,6 +2160,7 @@ fn billing_from_account(account: &Value) -> Option<Value> {
 
 fn finish_terminal(events: &mut Option<SyncSender<Value>>, shared: &Shared, data: Value) {
     let sink = events.take();
+    shared.provider_turn.store(false, Ordering::Release);
     // Durable, context and input cleanup precedes this detached old sink.
     // Publish idle before completion wakes a caller; never clear active again
     // after that caller can admit another turn or change verified settings.
@@ -2273,6 +2404,9 @@ for line in sys.stdin:
             peer_allowed: false,
             depth: 0,
             parent: None, routed: false,
+            provider_turn: AtomicBool::new(false),
+            provider_events: Mutex::new(None),
+            background_tasks: Mutex::new(TaskBook::default().snapshot()),
         });
         let mut cli = Cli::spawn(CliOptions {
             executable: &path,
@@ -2307,6 +2441,197 @@ for line in sys.stdin:
             admission: Mutex::new(()),
         });
         (dir, host)
+    }
+    /// Frames recorded from Claude Code 2.1.346: the turn that starts a task
+    /// ends, the task finishes later and the CLI starts a turn on its own.
+    fn self_started_turn_body() -> String {
+        format!(r#"if row['type']=='user':
+  emit({{'type':'system','subtype':'init','session_id':'{SESSION}'}})
+  if 'second' in json.dumps(row['message']['content']):
+   open(os.path.join(os.path.dirname(__file__),'second'),'w').close()
+   emit({{'type':'stream_event','session_id':'{SESSION}','parent_tool_use_id':None,'event':{{'type':'content_block_delta','index':0,'delta':{{'type':'text_delta','text':'second answer '}}}}}})
+   emit({{'type':'result','session_id':'{SESSION}','is_error':False}})
+   continue
+  emit({{'type':'system','subtype':'background_tasks_changed','session_id':'{SESSION}','tasks':[{{'task_id':'a1','task_type':'local_agent','subagent_type':'Explore','description':'Background probe','start_time':1}}]}})
+  emit({{'type':'system','subtype':'task_started','session_id':'{SESSION}','task_id':'a1','tool_use_id':'tool-1','description':'Background probe','subagent_type':'Explore','is_backgrounded':True,'task_type':'local_agent'}})
+  emit({{'type':'result','session_id':'{SESSION}','is_error':False}})
+  def later():
+   while not os.path.exists(os.path.join(os.path.dirname(__file__),'finish')): time.sleep(.01)
+   emit({{'type':'system','subtype':'task_updated','session_id':'{SESSION}','task_id':'a1','patch':{{'status':'completed'}}}})
+   emit({{'type':'system','subtype':'task_notification','session_id':'{SESSION}','task_id':'a1','status':'completed','summary':'PROBE OK'}})
+   emit({{'type':'system','subtype':'background_tasks_changed','session_id':'{SESSION}','tasks':[]}})
+   emit({{'type':'system','subtype':'init','session_id':'{SESSION}'}})
+   for word in ['the ','probe ','finished ']:
+    emit({{'type':'stream_event','session_id':'{SESSION}','parent_tool_use_id':None,'event':{{'type':'content_block_delta','index':0,'delta':{{'type':'text_delta','text':word}}}}}})
+    time.sleep(.05)
+   while not os.path.exists(os.path.join(os.path.dirname(__file__),'release')): time.sleep(.01)
+   emit({{'type':'assistant','session_id':'{SESSION}','parent_tool_use_id':None,'message':{{'role':'assistant','model':'claude-opus-5-5','content':[{{'type':'text','text':'the probe finished '}}]}}}})
+   emit({{'type':'result','session_id':'{SESSION}','is_error':False,'origin':{{'kind':'task-notification'}}}})
+  import threading;threading.Thread(target=later,daemon=True).start()
+"#)
+    }
+    fn log_interrupts() -> &'static str {
+        "if sub=='interrupt':open(os.path.join(os.path.dirname(__file__),'interrupted'),'w').close()"
+    }
+    fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// Collects what the daemon runtime would publish, and owns provider turns
+    /// when `accept` is set.
+    fn observe(host: &ClaudeHost, accept: bool) -> (Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<Value>>>) {
+        let (session, turns) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let (session_sink, turn_sink) = (session.clone(), turns.clone());
+        assert!(host.set_provider_event_handler(Arc::new(move |event| match event {
+            ProviderEvent::Event(event) => { session_sink.lock().unwrap().push(event); true }
+            ProviderEvent::Turn(_) if !accept => false,
+            ProviderEvent::Turn(events) => {
+                let sink = turn_sink.clone();
+                thread::spawn(move || for event in events { sink.lock().unwrap().push(event); });
+                true
+            }
+        })));
+        (session, turns)
+    }
+    fn has(events: &Mutex<Vec<Value>>, kind: &str) -> bool {
+        events.lock().unwrap().iter().any(|event| event["type"] == kind)
+    }
+    #[test]
+    fn claude_turn_started_by_a_finished_task_is_streamed_and_not_interrupted() {
+        let (dir, host) = fixture_with_startup(&self_started_turn_body(), log_interrupts(), None);
+        let (session, turns) = observe(&host, true);
+        host.prompt("first", &mut |_| {});
+        wait_until("the running task", || host.background_tasks().unwrap()["running"] == 1);
+        assert!(!host.has_active_work(), "a background task does not keep the turn open");
+        let row = host.background_tasks().unwrap()["tasks"][0].clone();
+        assert_eq!((row["title"].as_str(), row["kind"].as_str(), row["agent_type"].as_str()),
+            (Some("Background probe"), Some("agent"), Some("Explore")));
+        fs::write(dir.path().join("finish"), "").unwrap();
+        wait_until("the follow-up turn", || has(&turns, "turn_started"));
+        wait_until("its text", || has(&turns, "text_delta"));
+        assert!(host.has_active_work(), "a self-started turn is real work");
+        fs::write(dir.path().join("release"), "").unwrap();
+        wait_until("the end of that turn", || has(&turns, "turn_done"));
+        assert!(!dir.path().join("interrupted").exists());
+        assert!(!host.has_active_work());
+        let turns = turns.lock().unwrap().clone();
+        assert_eq!(turns[0]["data"], json!({"provider_started":true,
+            "task":{"title":"Background probe","kind":"agent","status":"completed"}}));
+        let text: String = turns.iter().filter(|event| event["type"] == "text_delta")
+            .map(|event| event["data"]["text"].as_str().unwrap()).collect();
+        assert_eq!(text, "the probe finished ");
+        assert_eq!(turns.last().unwrap()["data"]["is_error"], false);
+        let last = session.lock().unwrap().last().unwrap().clone();
+        assert_eq!((last["type"].as_str(), last["data"]["running"].as_u64(), last["data"]["tasks"][0]["summary"].as_str()),
+            (Some("background_tasks"), Some(0), Some("PROBE OK")));
+        assert!(fs::read_to_string(host.shared.store.transcript_path()).unwrap().contains("the probe finished"));
+        host.shutdown();
+    }
+    /// Claude Code gives each background command its own process session and
+    /// stops it on SIGTERM. Measured with 2.1.346: SIGKILL leaves it running.
+    #[test]
+    fn stopping_a_session_stops_its_background_commands() {
+        let body = format!(r#"if row['type']=='user':
+  import signal,subprocess
+  job=subprocess.Popen(['sleep','300'],start_new_session=True)
+  def stop(*_): job.kill();job.wait();os._exit(143)
+  signal.signal(signal.SIGTERM,stop)
+  open(os.path.join(os.path.dirname(__file__),'job'),'w').write(str(job.pid))
+  emit({{'type':'system','subtype':'init','session_id':'{SESSION}'}})
+  emit({{'type':'system','subtype':'task_started','session_id':'{SESSION}','task_id':'b1','description':'Dev server','is_backgrounded':True,'task_type':'local_bash'}})
+  emit({{'type':'result','session_id':'{SESSION}','is_error':False}})
+"#);
+        let (dir, host) = fixture_with_startup(&body, "pass", None);
+        let (session, _) = observe(&host, true);
+        host.prompt("first", &mut |_| {});
+        wait_until("the background command", || host.background_tasks().unwrap()["running"] == 1);
+        let job: i32 = fs::read_to_string(dir.path().join("job")).unwrap().parse().unwrap();
+        let started = Instant::now();
+        host.shutdown();
+        let left = unsafe { libc::kill(job, 0) } == 0;
+        if left { unsafe { libc::kill(job, libc::SIGKILL); } }
+        assert!(!left, "the command outlived its session");
+        assert!(started.elapsed() < Duration::from_secs(3), "the wait ends when the CLI exits");
+        assert_eq!(session.lock().unwrap().last().unwrap()["data"]["running"], 0);
+    }
+    #[test]
+    fn a_prompt_waits_for_the_turn_claude_started_itself() {
+        let (dir, host) = fixture_with_startup(&self_started_turn_body(), log_interrupts(), None);
+        let (_, turns) = observe(&host, true);
+        host.prompt("first", &mut |_| {});
+        fs::write(dir.path().join("finish"), "").unwrap();
+        wait_until("the follow-up turn", || has(&turns, "text_delta"));
+        let (other, events) = (host.clone(), Arc::new(Mutex::new(Vec::new())));
+        let sink = events.clone();
+        let prompt = thread::spawn(move || other.prompt("second", &mut |event| sink.lock().unwrap().push(event)));
+        thread::sleep(Duration::from_millis(300));
+        assert!(!dir.path().join("second").exists(), "the prompt must not reach Claude during its own turn");
+        assert!(events.lock().unwrap().is_empty());
+        fs::write(dir.path().join("release"), "").unwrap();
+        prompt.join().unwrap();
+        let events = events.lock().unwrap().clone();
+        assert_eq!(events[0]["type"], "turn_started");
+        assert!(events.iter().any(|event| event["data"]["text"].as_str().is_some_and(|text| text.contains("second answer"))));
+        assert_eq!((events.last().unwrap()["type"].as_str(), events.last().unwrap()["data"]["is_error"].as_bool()),
+            (Some("turn_done"), Some(false)));
+        assert!(has(&turns, "turn_done"));
+        host.shutdown();
+    }
+    #[test]
+    fn a_refused_self_started_turn_is_stopped_and_the_next_prompt_still_works() {
+        let (dir, host) = fixture_with_startup(&self_started_turn_body(), log_interrupts(), None);
+        let (session, _) = observe(&host, false);
+        host.prompt("first", &mut |_| {});
+        fs::write(dir.path().join("finish"), "").unwrap();
+        wait_until("the refusal", || has(&session, "provider_turn_refused"));
+        wait_until("the interrupt", || dir.path().join("interrupted").exists());
+        fs::write(dir.path().join("release"), "").unwrap();
+        let mut events = Vec::new();
+        host.prompt("second", &mut |event| events.push(event));
+        assert_eq!(events.last().unwrap()["data"]["is_error"], false, "{events:?}");
+        host.shutdown();
+    }
+    #[test]
+    fn output_after_a_turn_without_a_new_turn_is_ignored_safely() {
+        let body = format!(r#"if row['type']=='user':
+  emit({{'type':'result','session_id':'{SESSION}','is_error':False}})
+  emit({{'type':'system','subtype':'init','session_id':'{SESSION}'}})
+  emit({{'type':'stream_event','session_id':'{SESSION}','parent_tool_use_id':'tool-1','event':{{'type':'content_block_delta','index':0,'delta':{{'type':'text_delta','text':'subagent text'}}}}}})
+"#);
+        let (dir, host) = fixture_with_startup(&body, log_interrupts(), None);
+        let (_, turns) = observe(&host, true);
+        for prompt in ["one", "two"] {
+            let mut events = Vec::new();
+            host.prompt(prompt, &mut |event| events.push(event));
+            assert_eq!(events.last().unwrap()["data"]["is_error"], false);
+            thread::sleep(Duration::from_millis(100));
+            assert!(!host.has_active_work(), "init alone is not a running turn");
+        }
+        assert!(turns.lock().unwrap().is_empty() && !dir.path().join("interrupted").exists());
+        host.shutdown();
+    }
+    #[test]
+    fn stop_task_reaches_claude_only_for_a_running_task() {
+        let stop = format!(r#"if sub=='stop_task':
+   open(os.path.join(os.path.dirname(__file__),'stopped-'+request['task_id']),'w').close()
+   emit({{'type':'system','subtype':'task_notification','session_id':'{SESSION}','task_id':request['task_id'],'status':'stopped','summary':''}})"#);
+        let (dir, host) = fixture_with_startup(&self_started_turn_body(), &stop, None);
+        observe(&host, true);
+        assert!(host.call("stop_task", &json!({"task_id":"a1"})).is_err(), "not started yet");
+        host.prompt("first", &mut |_| {});
+        wait_until("the running task", || host.background_tasks().unwrap()["running"] == 1);
+        for id in [json!("other"), json!("../a1"), json!(1), Value::Null] {
+            assert!(host.call("stop_task", &json!({"task_id":id})).is_err());
+        }
+        assert_eq!(host.call("stop_task", &json!({"task_id":"a1"})).unwrap()["task_id"], "a1");
+        assert!(dir.path().join("stopped-a1").exists());
+        wait_until("the stopped task", || host.background_tasks().unwrap()["tasks"][0]["status"] == "stopped");
+        assert_eq!(host.call("stop_task", &json!({"task_id":"a1"})).unwrap_err(), "This task is no longer running");
+        host.shutdown();
+        assert_eq!(host.background_tasks().unwrap()["tasks"], json!([]), "tasks end with the CLI");
     }
     #[test]
     fn expired_telemetry_after_peer_turn_does_not_block_the_next_prompt() {

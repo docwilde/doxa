@@ -223,6 +223,15 @@ impl Host for BudgetHost {
     fn isolation_status(&self) -> Option<Value> { self.inner.isolation_status() }
     fn has_active_work(&self) -> bool { self.inner.has_active_work() }
     fn peer_tools_ready(&self) -> bool { self.inner.peer_tools_ready() }
+    fn set_provider_event_handler(&self, handler: doxa_runtime::ProviderEventHandler) -> bool {
+        // The ceiling is checked before each prompt. A turn nobody prompted would
+        // spend past it unchecked, so it is refused.
+        self.inner.set_provider_event_handler(Arc::new(move |event| match event {
+            doxa_runtime::ProviderEvent::Turn(_) => false,
+            event => handler(event),
+        }))
+    }
+    fn background_tasks(&self) -> Option<Value> { self.inner.background_tasks() }
     fn set_session_tool_handler(&self, handler: doxa_runtime::PeerToolHandler) -> bool { self.inner.set_session_tool_handler(handler) }
     fn set_peer_tool_handler(&self, handler: doxa_runtime::PeerToolHandler) -> bool { self.inner.set_peer_tool_handler(handler) }
     fn initial_effort(&self) -> Option<String> { self.inner.initial_effort() }
@@ -299,6 +308,31 @@ mod tests {
         assert_eq!(events[2]["type"], "turn_refused");
         assert_eq!(events[2]["data"]["spent_usd"], 1.2);
         assert_eq!(events[2]["data"]["ceiling_usd"], 1.0);
+    }
+    struct SelfStartingHost(std::sync::Mutex<Option<doxa_runtime::ProviderEventHandler>>);
+    impl Host for SelfStartingHost {
+        fn prompt(&self, _: &str, _: &mut dyn FnMut(Value)) {}
+        fn call(&self, _: &str, _: &Value) -> Result<Value, String> { Ok(json!({})) }
+        fn set_provider_event_handler(&self, handler: doxa_runtime::ProviderEventHandler) -> bool {
+            *self.0.lock().unwrap() = Some(handler); true
+        }
+        fn background_tasks(&self) -> Option<Value> { Some(json!({"running":1})) }
+    }
+    #[test]
+    fn turns_nobody_prompted_cannot_spend_but_task_updates_pass() {
+        let inner = Arc::new(SelfStartingHost(std::sync::Mutex::new(None)));
+        let host = BudgetHost::new(inner.clone(), 1.0);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        assert!(host.set_provider_event_handler(Arc::new(move |event| {
+            log.lock().unwrap().push(match event { doxa_runtime::ProviderEvent::Event(event) => event, _ => json!("turn") }); true
+        })));
+        let provider = inner.0.lock().unwrap().clone().unwrap();
+        let (_events, turn) = std::sync::mpsc::sync_channel(1);
+        assert!(!provider(doxa_runtime::ProviderEvent::Turn(turn)));
+        assert!(provider(doxa_runtime::ProviderEvent::Event(json!({"type":"background_tasks"}))));
+        assert_eq!(*seen.lock().unwrap(), [json!({"type":"background_tasks"})]);
+        assert_eq!(host.background_tasks().unwrap()["running"], 1);
     }
     #[test]
     fn missing_cost_fails_closed_after_one_turn() {

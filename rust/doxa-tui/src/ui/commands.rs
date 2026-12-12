@@ -44,6 +44,7 @@ enum LocalCommand {
     Usage,
     Context,
     Queue,
+    Tasks,
     Clear,
     Detach,
     Attach,
@@ -98,6 +99,8 @@ impl<'a> ParsedCommand<'a> {
         }
         let line = input.trim();
         let (name, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        // Accept the singular too. It is an easy slip and has no other meaning.
+        let name = if name == "/task" { "/tasks" } else { name };
         let kind = COMMANDS.iter().find(|row| row.name == name)?.kind;
         Some(Self { kind, args })
     }
@@ -147,6 +150,7 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
     CommandHelp { kind: LocalCommand::Usage, name: "/usage", form: "/usage", summary: "Session usage", support: "local · reported totals only" },
     CommandHelp { kind: LocalCommand::Context, name: "/context", form: "/context", summary: "Context window", support: "local · official telemetry and reported context details" },
     CommandHelp { kind: LocalCommand::Queue, name: "/queue", form: "/queue", summary: "Queued prompts", support: "local · cancel selected item with X" },
+    CommandHelp { kind: LocalCommand::Tasks, name: "/tasks", form: "/tasks", summary: "Subagents and background commands", support: "local · stop selected task with X · Claude sessions" },
     CommandHelp { kind: LocalCommand::Clear, name: "/clear", form: "/clear", summary: "Fresh session in this tab", support: "local · idle session and writable tabset required" },
     CommandHelp { kind: LocalCommand::Detach, name: "/detach", form: "/detach", summary: "Leave session running", support: "local" },
     CommandHelp { kind: LocalCommand::Attach, name: "/attach", form: "/attach [prefix]", summary: "Attach live session", support: "local · new tab" },
@@ -200,6 +204,7 @@ impl App {
             || self.engine_picker
             || self.action_menu
             || self.history_modal
+            || self.task_picker.is_some()
             || self.queue_picker.is_some()
             || self.attach_picker.is_some()
             || self.branch_picker.is_some()
@@ -316,6 +321,7 @@ impl App {
                 | LocalCommand::Beliefs
                 | LocalCommand::Diff
                 | LocalCommand::Peers
+                | LocalCommand::Tasks
                 | LocalCommand::Split
                 | LocalCommand::Vsplit
                 | LocalCommand::Pane
@@ -411,6 +417,7 @@ impl App {
             LocalCommand::Peers => {
                 self.open_peer_map(self.active_group);
             }
+            LocalCommand::Tasks => self.open_tasks(self.active_group, None),
             LocalCommand::Split => {
                 self.split_active_pane(Split::Horizontal);
             }

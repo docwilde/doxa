@@ -995,6 +995,7 @@ impl App {
             for id in report.stopped {
                 self.offline_ids.insert(id.clone());
                 self.session_activity.remove(&id);
+                self.forget_tasks(&id);
                 self.input_requests
                     .retain(|request| request.session_id != id);
             }

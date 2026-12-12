@@ -5,6 +5,25 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.94 — 2026-12-12
+
+**Background tasks**
+
+- Show running subagents and background commands as a **`Tasks N`** chip in the status bar and as child rows under their session in the rail. Claude sessions only; no other engine reports background work to DOXA yet.
+- Add **`/tasks`**: kind, state, running time, tokens and current activity, plus the last 10 finished tasks. Press **X** twice to stop one.
+- Fix DOXA interrupting Claude when it continued by itself after background work finished. That follow-up now runs as a normal turn, and new prompts queue behind it.
+
+**Stopping and restoring sessions**
+
+- Fix background commands outliving their session. Stopping a Claude session now ends them first; closing the terminal alone does not.
+- Keep a session without an attached terminal running until its background tasks finish. Before, it closed after two minutes by default.
+- Fix reopened transcripts showing a subagent's own text as if Claude had written it.
+
+**Not covered**
+
+- Sessions with a spending or turn limit still stop such follow-ups, because the limit covers prompted turns only. The transcript now says so.
+- A background agent that asks for permission while no turn is running is still refused.
+
 ## 2.0.0-beta.93 — 2026-12-09
 
 **Claude sign-in over SSH and mosh**

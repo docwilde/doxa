@@ -1,5 +1,6 @@
 //! Native DOXA protocol host. The fixture remains an explicit test mode.
 mod agent_tools;
+mod background_tasks;
 mod mcp;
 mod antigravity_host;
 mod tool_evidence;
