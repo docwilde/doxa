@@ -105,6 +105,8 @@ impl Host for IsolationHost {
     fn set_peer_tool_handler(&self,handler:PeerToolHandler)->bool{self.inner.set_peer_tool_handler(handler)}
     fn set_session_tool_handler(&self,handler:PeerToolHandler)->bool{self.inner.set_session_tool_handler(handler)}
     fn peer_tools_ready(&self)->bool{self.inner.peer_tools_ready()}
+    fn set_provider_event_handler(&self,handler:doxa_runtime::ProviderEventHandler)->bool{self.inner.set_provider_event_handler(handler)}
+    fn background_tasks(&self)->Option<Value>{self.inner.background_tasks()}
     fn billing_snapshot(&self)->Option<Value>{self.inner.billing_snapshot()}
     fn lore_enabled(&self)->Option<bool>{self.inner.lore_enabled()}
     fn account_snapshot(&self)->Option<Value>{self.inner.account_snapshot()}

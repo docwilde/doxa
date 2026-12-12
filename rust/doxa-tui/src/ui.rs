@@ -2,6 +2,7 @@
 mod actions;
 mod auth_visibility;
 mod attachments;
+mod background_tasks;
 mod bars;
 mod commands;
 mod choice_dropdown;
@@ -602,6 +603,7 @@ struct ChipInfo {
 
 fn chip_hint(kind: &str) -> &'static str {
     match kind {
+        "tasks" => "Subagents and background commands running in this session · click to inspect or stop",
         "attachments" => "Attach images and UTF-8 files · Alt+A",
         "remote" => "Session is controlled through a private DOXA hub",
         "remote_engine" => "Engine reported by the remote session host",
@@ -1487,6 +1489,9 @@ enum RailRow {
     Heading(usize),
     Session(usize),
     Pane { group: usize, active: usize },
+    /// Background work of the session row above it.
+    Task { session: usize, task: usize },
+    MoreTasks { session: usize, hidden: usize },
     FleetHeading(usize),
     ProjectHeading(String),
     PastHeading,
@@ -1685,6 +1690,9 @@ pub struct App {
     session_capabilities: HashMap<String, EngineCapabilities>,
     permission_modes: HashMap<String, String>,
     session_activity: HashMap<String, (bool, usize)>,
+    background_tasks: HashMap<String, background_tasks::TaskList>,
+    task_picker: Option<background_tasks::TaskPicker>,
+    tasks_drawn_at: Instant,
     peer_message_ids: HashMap<String, transcript_messages::MessageIdIndex>,
     unread_sessions: HashSet<String>,
     streaming_text: HashSet<String>,
@@ -2004,6 +2012,9 @@ impl Default for App {
             session_capabilities: HashMap::new(),
             permission_modes: HashMap::new(),
             session_activity: HashMap::new(),
+            background_tasks: HashMap::new(),
+            task_picker: None,
+            tasks_drawn_at: Instant::now(),
             peer_message_ids: HashMap::new(),
             unread_sessions: HashSet::new(),
             streaming_text: HashSet::new(),

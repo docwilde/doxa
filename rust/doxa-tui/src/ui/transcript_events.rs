@@ -159,6 +159,13 @@ pub(super) fn set_reasoning_marker(session: &mut Session, stream: &ReasoningStre
     append_transcript(session, &format!("\n\n{marker}\n\n"))
 }
 
+/// " · title (status)" of the task whose end made the engine continue.
+fn finished_task(data: &serde_json::Value) -> String {
+    let field = |key| event_string(&data["task"], key).unwrap_or_default();
+    let (title, status) = (field("title"), field("status"));
+    if title.is_empty() { String::new() } else { format!(" · {title} ({status})") }
+}
+
 pub(super) fn structured_event(event_type: &str, data: &serde_json::Value) -> Option<String> {
     let field = |key| event_string(data, key).unwrap_or_default();
     let row = match event_type {
@@ -207,6 +214,11 @@ pub(super) fn structured_event(event_type: &str, data: &serde_json::Value) -> Op
         "needs_input" => format!("Needs input: {} · {}", field("kind"), field("tool_name")),
         "needs_input_resolved" => "Input request resolved".into(),
         "turn_refused" => format!("Turn refused: {}", field("message")),
+        "turn_started" if data["provider_started"] == true =>
+            format!("Continued after background work{}", finished_task(data)),
+        "provider_turn_refused" => format!(
+            "Follow-up stopped: background work finished{}, but this session's spending or turn limit covers prompted turns only. Send a prompt to continue.",
+            finished_task(data)),
         "session_done" => "Session ended".into(),
         "replay_gap" => "Some session events were missed during reconnect".into(),
         "remote_driver_changed" => format!(

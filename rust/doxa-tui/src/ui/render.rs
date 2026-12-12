@@ -2045,8 +2045,11 @@ impl App {
         let selected = self.rail_order().get(self.rail_selected).copied();
         let active = self.groups.get(self.active_group).and_then(|group| group.active_id());
         let mut lines = Vec::new();
-        for row in rows.iter().skip(start).take(visible) {
+        for (position, row) in rows.iter().enumerate().skip(start).take(visible) {
             match row {
+                RailRow::Task { .. } | RailRow::MoreTasks { .. } => {
+                    lines.push(self.rail_task_line(row, &rows[position + 1..], usize::from(area.width.saturating_sub(2))));
+                }
                 RailRow::FleetHeading(index) => {
                     let group=&self.fleet_rail.groups[*index];
                     let caret=if group.collapsed {"▸"} else {"▾"};
@@ -2648,6 +2651,8 @@ impl App {
                 self.draw_chip_info(frame, inner[2]);
             } else if self.history_modal {
                 self.draw_history(frame, inner[2]);
+            } else if self.task_picker.is_some() {
+                self.draw_task_picker(frame, inner[2]);
             } else if self.queue_picker.is_some() {
                 self.draw_queue_picker(frame, inner[2]);
             } else if self.attach_picker.is_some() {
@@ -2689,7 +2694,7 @@ impl App {
             chip_spans.push(Span::styled(
                 text,
                 Style::default()
-                    .fg(quota_color.unwrap_or(if hovered { theme::ACCENT } else { theme::TEXT }))
+                    .fg(quota_color.unwrap_or(if hovered || kind == "tasks" { theme::ACCENT } else { theme::TEXT }))
                     .bg(theme::HIGHLIGHT)
                     .add_modifier(if active && self.focus == Focus::Chip(kind) {
                         Modifier::BOLD | Modifier::UNDERLINED | Modifier::REVERSED

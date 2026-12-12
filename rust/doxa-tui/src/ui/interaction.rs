@@ -102,6 +102,10 @@ impl App {
                     self.repo_picker = None;
                     self.notice = "Enlarge active pane to choose a directory".into();
                 }
+                if self.task_picker.is_some() && self.active_chooser_rect().is_none() {
+                    self.task_picker = None;
+                    self.notice = "Enlarge active pane to inspect background tasks".into();
+                }
                 if self.queue_picker.is_some() && self.active_chooser_rect().is_none() {
                     self.queue_picker = None;
                     self.notice = "Enlarge active pane to inspect queued prompts".into();
@@ -544,6 +548,7 @@ impl App {
             || self.engine_picker
             || self.action_menu
             || self.history_modal
+            || self.task_picker.is_some()
             || self.queue_picker.is_some()
             || self.attach_picker.is_some()
             || self.branch_picker.is_some()
@@ -1027,6 +1032,9 @@ impl App {
         }
         if self.history_modal {
             return self.history_key(key);
+        }
+        if self.task_picker.is_some() {
+            return self.tasks_key(key);
         }
         if self.queue_picker.is_some() {
             return self.queue_key(key);
@@ -2115,6 +2123,8 @@ impl App {
                 picker.selected = index;
                 return true;
             }
+        } else if self.task_picker.is_some() {
+            return self.hover_task(menu, row);
         } else if let Some(picker) = self.queue_picker.as_mut() {
             if row < menu.y + 2 {
                 return false;
@@ -3003,6 +3013,9 @@ impl App {
                 _ => return false,
             }
         }
+        if self.task_picker.is_some() {
+            return self.tasks_mouse(mouse);
+        }
         if self.queue_picker.is_some() {
             let Some(menu) = self.active_chooser_rect() else {
                 return false;
@@ -3356,6 +3369,7 @@ impl App {
             || self.map_modal
             || self.action_menu
             || self.history_modal
+            || self.task_picker.is_some()
             || self.queue_picker.is_some()
             || self.attach_picker.is_some()
             || self.branch_picker.is_some()
@@ -3471,6 +3485,14 @@ impl App {
                                 if double_click {
                                     self.pending_rename = Some(id);
                                 }
+                                return true;
+                            }
+                            Some(RailRow::Task { session, task }) => {
+                                self.open_rail_task(*session, Some(*task));
+                                return true;
+                            }
+                            Some(RailRow::MoreTasks { session, .. }) => {
+                                self.open_rail_task(*session, None);
                                 return true;
                             }
                             Some(RailRow::FleetHeading(index)) => {

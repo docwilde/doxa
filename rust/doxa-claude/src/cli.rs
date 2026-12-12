@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 pub const MAX_CLI_FRAME: usize = 8 * 1024 * 1024;
+/// Claude Code 2.1.346 needs about 0.8 s to stop its background commands.
+const DETACHED_WORK_GRACE: Duration = Duration::from_secs(3);
 pub struct CliOptions<'a> {
     pub executable: &'a Path,
     pub cwd: &'a Path,
@@ -38,6 +40,7 @@ pub struct Cli {
     frames: Receiver<Result<Value, Error>>,
     next: u64,
     terminated: bool,
+    detached_work: bool,
 }
 impl Cli {
     pub fn spawn(o: CliOptions<'_>) -> Result<Self, Error> {
@@ -170,6 +173,7 @@ impl Cli {
             frames: rx,
             next: 1,
             terminated: false,
+            detached_work: false,
         })
     }
     pub fn send(&mut self, value: Value) -> Result<(), Error> {
@@ -246,9 +250,28 @@ impl Cli {
             mpsc::RecvTimeoutError::Disconnected => Error::Closed,
         })?
     }
+    /// Whether the CLI runs background commands. Each has a process session of
+    /// its own, so killing the CLI's group would leave it running unattended.
+    pub fn set_detached_work(&mut self, running: bool) { self.detached_work = running; }
+    /// Let the CLI stop its background commands. It does so on SIGTERM; closing
+    /// its input instead makes it wait for them to finish.
+    fn stop_detached_work(&self) {
+        let pid = self.child.id();
+        unsafe { libc::kill(-(pid as i32), libc::SIGTERM); }
+        let deadline = Instant::now() + DETACHED_WORK_GRACE;
+        while Instant::now() < deadline {
+            // Look without reaping: the process ID must stay ours for the kill.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let waited = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+            if waited != 0 || unsafe { info.si_pid() } != 0 { return; }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
     pub fn terminate(&mut self) {
         if !self.terminated {
             self.terminated = true;
+            if self.detached_work { self.stop_detached_work(); }
             unsafe {
                 libc::kill(-(self.child.id() as i32), libc::SIGKILL);
             }

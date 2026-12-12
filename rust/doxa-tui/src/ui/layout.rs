@@ -225,6 +225,8 @@ impl App {
             format!("chip_info:{}", info.kind)
         } else if self.history_modal {
             "history".into()
+        } else if self.task_picker.is_some() {
+            "tasks".into()
         } else if self.queue_picker.is_some() {
             "queue".into()
         } else if self.attach_picker.is_some() {
@@ -281,7 +283,7 @@ impl App {
             rows.push(RailRow::PastHeading);
             rows.extend(past.into_iter().map(RailRow::Session));
         }
-        rows
+        self.with_rail_tasks(rows)
     }
 
     /// Keep the displayed group order frozen while marks change, blink, or a
@@ -366,7 +368,10 @@ impl App {
             RailRow::Session(index) | RailRow::Pane { active: index, .. } => Some(*index) == selected,
             _ => false,
         }).unwrap_or(0);
-        row.saturating_sub(visible - 1).min(rows.len() - visible)
+        // Bring the selected session's tasks into view with it.
+        let tasks = rows[row + 1..].iter()
+            .take_while(|row| matches!(row, RailRow::Task { .. } | RailRow::MoreTasks { .. })).count();
+        (row + tasks).saturating_sub(visible - 1).min(row).min(rows.len() - visible)
     }
 
     pub(super) fn pane_count(&self) -> usize {
@@ -665,6 +670,8 @@ impl App {
                 .map(|&index| 1 + self.history_snippets(&self.sessions[index].id).len().min(2))
                 .sum();
             (rows + 3).clamp(5, 15) as u16
+        } else if self.task_picker.is_some() {
+            self.task_picker_height()
         } else if let Some(picker) = &self.queue_picker {
             (picker.rows.len() + 3).clamp(5, 15) as u16
         } else if self.attach_picker.is_some() {
@@ -718,6 +725,9 @@ impl App {
         }
         let telemetry = id.and_then(|id| self.session_telemetry.get(id));
         let mut chips = Vec::new();
+        // First, because narrow panes hide the last chips.
+        let tasks = id.map_or(0, |id| self.running_tasks(id));
+        if tasks > 0 { chips.push(("tasks", format!("Tasks {tasks}"))); }
         // Display the provider-reported permission policy even when this
         // engine does not expose a mutable mode control.
         if let Some(mode) = id.and_then(|id| self.permission_modes.get(id)) {
@@ -1018,6 +1028,7 @@ impl App {
     pub(super) fn activate_chip(&mut self, kind: &'static str, group: usize) {
         match kind {
             "attachments"=>self.open_attachments(),
+            "tasks" => self.open_tasks(group, None),
             "permission" => self.open_permission_picker(),
             "engine" => self.open_engine_picker(),
             "model" => self.open_model_picker(),
@@ -1202,6 +1213,7 @@ impl App {
             || self.tool_modal
             || self.action_menu
             || self.history_modal
+            || self.task_picker.is_some()
             || self.queue_picker.is_some()
             || self.attach_picker.is_some()
             || self.branch_picker.is_some()

@@ -186,6 +186,7 @@ impl App {
                 message,
             } => {
                 self.session_activity.remove(&session_id);
+                self.forget_tasks(&session_id);
                 self.apply_update(DaemonUpdate::Status {
                     id: session_id,
                     text: "Disconnected".into(),
@@ -199,6 +200,7 @@ impl App {
                         .entry(session_id.clone())
                         .or_default()
                         .update_status(status);
+                    self.sync_tasks(&session_id, status);
                     self.refresh_usage_info(&session_id);
                     true
                 } else {
@@ -377,6 +379,7 @@ impl App {
                 picker.selected = picker.selected.min(picker.rows.len().saturating_sub(1));
                 true
             }
+            "stop_task_reply" => self.stop_task_reply(&frame),
             "queue_cancel_reply" => {
                 let Some(id) = frame["session_id"].as_str() else {
                     return false;
@@ -701,6 +704,7 @@ impl App {
                     transcript,
                     status: "Connected".into(),
                 }));
+                self.sync_tasks(id, &frame);
                 self.request_auto_diff(id);
                 self.notice = format!(
                     "Connected · {}",
@@ -956,6 +960,7 @@ impl App {
                             false
                         }
                     }
+                    "background_tasks" => self.apply_tasks(&id, data),
                     "reasoning_progress" => self.append_reasoning(&id, data, true),
                     "reasoning_delta" => self.append_reasoning(&id, data, false),
                     "turn_started" => {
@@ -975,6 +980,8 @@ impl App {
                                 let clipped = super::transcript_messages::append(session, &message, index);
                                 self.transcript_evicted(&id, clipped);
                             }
+                        } else if data["provider_started"] == true {
+                            self.append_event(&id, event_type, data);
                         } else if let Some(prompt) = data
                             .get("prompt")
                             .and_then(|v| v.as_str())
@@ -1184,6 +1191,7 @@ impl App {
                             .retain(|(session, _, _)| session != &id);
                         self.streaming_text.remove(&id);
                         self.session_activity.remove(&id);
+                        self.forget_tasks(&id);
                         self.unread_sessions.remove(&id);
                         let before = self.diff_reject_queue.len();
                         self.diff_reject_queue.retain(|item| item.session_id != id);
@@ -1451,6 +1459,7 @@ impl App {
                         .map(|index| self.sessions[*index].id.clone());
                     self.sessions.retain(|session| session.id != id);
                     self.session_activity.remove(id);
+                    self.forget_tasks(id);
                     self.unread_sessions.remove(id);
                     self.session_identity.remove(id);
                     self.session_cwds.remove(id);
@@ -1520,6 +1529,7 @@ impl App {
                     .entry(id.to_owned())
                     .or_default()
                     .update_status(status);
+                self.sync_tasks(id, status);
                 self.refresh_usage_info(id);
                 true
             }
@@ -1536,6 +1546,7 @@ impl App {
                             .entry(id.to_owned())
                             .or_default()
                             .update_status(status);
+                        self.sync_tasks(id, status);
                         self.refresh_usage_info(id);
                         let identity = self.session_identity.entry(id.to_owned()).or_default();
                         if status.get("engine").is_some() {
@@ -1602,6 +1613,7 @@ impl App {
             "client_notice" => {
                 if let Some(id) = frame.get("session_id").and_then(|v| v.as_str()) {
                     self.session_activity.remove(id);
+                    self.forget_tasks(id);
                     self.apply_update(DaemonUpdate::Status {
                         id: id.into(),
                         text: "Disconnected".into(),

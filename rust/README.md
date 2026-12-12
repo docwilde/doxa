@@ -62,6 +62,7 @@ Start with `--isolation native|docker-open|docker-offline` or choose a profile i
 | Open action palette / peer map | Ctrl+P / Ctrl+M |
 | Search turns | Ctrl+R or `/search TEXT` |
 | Open tool calls | Alt+T |
+| Inspect or stop background tasks | Tasks chip or `/tasks` |
 | Attach prompt files | Attach chip, palette **Attach files**, or Alt+A |
 | Close tab / stop daemon / exit window | Ctrl+W / Ctrl+X / Ctrl+Q |
 
@@ -109,6 +110,35 @@ in the pane must resolve to the same root. DOXA stores explicit edits in
 The active row of a multi-tab pane shows its tab count and strongest urgency,
 including the number and short title of a hidden tab that needs attention.
 Unknown roots and conflicting labels keep the neutral style.
+
+### Background tasks
+
+Claude can run subagents and shell commands in the background. While any of them
+run, the status bar shows a **Tasks** chip with their number, and the rail lists
+each one below its session with its running time: `◆` marks a subagent and `$` a
+command. A subagent's own subagents are indented below it. The rail shows up to
+five tasks per session; `+N more` stands for the rest.
+
+Open the list with `/tasks`, the chip or a rail row. It shows each task's kind,
+state, running time, tokens and current activity, and keeps the last ten finished
+tasks. Press **X** twice to stop the selected task.
+
+When background work finishes, Claude may continue without a new prompt. DOXA
+runs that follow-up as a normal turn, names the finished task in the transcript,
+and queues your prompts until the turn ends. Three limits apply:
+
+- Sessions with a spending or turn limit stop these follow-ups, because the limit
+  covers prompted turns only. Send a prompt to continue.
+- A background agent that asks for permission while no turn is running is refused.
+- Background tasks end when their Claude process ends, for example when the
+  session stops or its isolation profile changes.
+
+Closing the terminal does not end them: a session with no terminal attached stays
+up until its background tasks finish. A command that never exits, such as a
+development server, therefore keeps its session running until you stop either one.
+
+Codex, Antigravity, the API engines and the Model Router do not report background
+work to DOXA.
 
 ## Review and permissions
 

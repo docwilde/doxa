@@ -78,7 +78,7 @@ fn command_target(command:&crate::bridge::WorkerCommand)->Option<&str>{
         Launch(..)=>None,
         Attach(id,..)|AttachRuntime(id,..)|Prompt(id,..)|PromptAttachments(id,..)|Answer(id,..)|Peers(id)|Message(id,..)|Models(id)
         |SetModel(id,..)|SetEffort(id,..)|SetPermissionMode(id,..)|SetIsolation(id,..)|Branch(id,..)
-        |QueueList(id)|ContextDetail(id)|RemoteHistory(id,..)|QueueCancel(id,..)|Status(id)|RefreshBilling(id)|Stop(id)
+        |QueueList(id)|ContextDetail(id)|RemoteHistory(id,..)|QueueCancel(id,..)|StopTask(id,..)|Status(id)|RefreshBilling(id)|Stop(id)
         |FinalizeForClear(id)=>Some(id),
     }
 }
@@ -685,6 +685,7 @@ fn run_loop_with_remote(
         changed |= app.tick_rail_sort(Instant::now());
         changed |= app.tick_spinner(Instant::now());
         changed |= app.tick_clock(Instant::now());
+        changed |= app.tick_tasks(Instant::now());
         changed |= app.tick_chip_hover(Instant::now());
         changed |= app.tick_belief_preview(Instant::now());
         changed |= app.peer_map.tick(Instant::now());
@@ -739,6 +740,7 @@ fn run_loop_with_remote(
             if !app.pending_queue_commands.is_empty() {
                 app.pending_queue_commands.clear();
                 app.queue_picker = None;
+                app.task_picker = None;
                 app.notice = "Queue unavailable · daemon connection closed".into();
                 changed = true;
             }
@@ -770,6 +772,8 @@ fn run_loop_with_remote(
             if disconnected {
                 prompt_sender = None;
                 app.session_activity.clear();
+                app.background_tasks.clear();
+                app.task_picker = None;
                 changed = true;
             }
         }
@@ -1025,6 +1029,7 @@ pub(super) fn dispatch_queue_commands(
             }
             Err(TrySendError::Disconnected(_)) => {
                 app.queue_picker = None;
+                app.task_picker = None;
                 app.notice = "Queue unavailable · daemon connection closed".into();
                 return true;
             }

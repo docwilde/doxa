@@ -11,7 +11,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -117,6 +117,18 @@ fn valid_peer_session_id(value: &str) -> bool {
         && value.bytes().skip(1).all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
+/// Provider activity that no prompt asked for.
+pub enum ProviderEvent {
+    /// Session state to publish outside any turn.
+    Event(Value),
+    /// A turn the provider started itself. The daemon owns it like a prompted
+    /// turn: the session is busy until it ends and new prompts are queued.
+    Turn(Receiver<Value>),
+}
+/// Returns false when the activity cannot be accepted; the host must then stop
+/// a refused turn. Hosts call this from their event loop, so it never blocks.
+pub type ProviderEventHandler = Arc<dyn Fn(ProviderEvent) -> bool + Send + Sync>;
+
 pub use doxa_input::Attachment;
 pub const NO_IMAGE_INPUT: &str = "This provider does not accept image attachments";
 
@@ -169,6 +181,16 @@ pub trait Host: Send + Sync + 'static {
     /// Separate host-owned session operators; independent of peer-send opt-in.
     fn set_session_tool_handler(&self, _: PeerToolHandler) -> bool { false }
     fn peer_tools_ready(&self) -> bool { false }
+    /// Called once at daemon start. Returns true when this host can report
+    /// activity outside a prompt.
+    fn set_provider_event_handler(&self, _: ProviderEventHandler) -> bool { false }
+    /// Forward one provider-started turn. Hosts that observe prompted turns
+    /// override this to observe these as well.
+    fn run_provider_turn(&self, events: Receiver<Value>, emit: &mut dyn FnMut(Value)) {
+        for event in events { emit(event); }
+    }
+    /// Running and recently finished background work; None when unsupported.
+    fn background_tasks(&self) -> Option<Value> { None }
     /// Provider-verified billing snapshot; None means unknown.
     fn billing_snapshot(&self) -> Option<Value> { None }
     /// Effective session memory policy, distinct from required secret scrubbing.
@@ -216,6 +238,10 @@ struct State {
     pending_inputs_complete: bool,
     next_seq: u64,
     ring: VecDeque<(u64, Vec<u8>)>,
+    /// Lowest cursor the ring can replay without loss.
+    replay_from: u64,
+    /// Sequence of the retained `background_tasks` snapshot.
+    tasks_seq: Option<u64>,
     clients: HashMap<u64, FrameSender>,
     remote_clients: HashMap<u64, String>,
     busy: bool,
@@ -293,7 +319,7 @@ impl Daemon {
         listener.set_nonblocking(true)?;
         Ok(Self {
             inner: Arc::new(Inner { state: Mutex::new(State {
-                pending_inputs: Vec::new(), pending_inputs_complete: true, next_seq: 0, ring: VecDeque::new(), clients: HashMap::new(), remote_clients: HashMap::new(), busy: false,
+                pending_inputs: Vec::new(), pending_inputs_complete: true, next_seq: 0, ring: VecDeque::new(), replay_from: 0, tasks_seq: None, clients: HashMap::new(), remote_clients: HashMap::new(), busy: false,
                 prompts: VecDeque::new(), next_queue_id: 1, next_turn_id: 1,
                 model, permission_mode, effort, pending_effort: None,
             }), controls: Mutex::new(()), host, session, stopping: AtomicBool::new(false), next_client_id: AtomicU64::new(1),
@@ -304,6 +330,15 @@ impl Daemon {
 
     pub fn start(self) -> DaemonHandle {
         let inner = self.inner.clone();
+        let owner = Arc::downgrade(&inner);
+        inner.host.set_provider_event_handler(Arc::new(move |event| {
+            let Some(inner) = owner.upgrade().filter(|inner| !inner.stopping.load(Ordering::Acquire)) else { return false; };
+            match event {
+                ProviderEvent::Event(event) => inner.publish(None, event),
+                ProviderEvent::Turn(events) => inner.start_provider_turn(events),
+            }
+            true
+        }));
         let socket_path = self.socket_path.clone();
         let socket_ino = self.socket_ino;
         let accept_thread = thread::spawn(move || {
@@ -351,9 +386,12 @@ impl DaemonHandle {
 
     /// Claim automatic shutdown atomically with attach/prompt admission. The
     /// caller must have checked its linger deadline; false rearms that clock.
+    /// Background tasks would end with the provider, so they hold the session
+    /// open although they leave it free to take prompts.
     pub fn expire_if_detached_idle(&self) -> bool {
         let Ok(_admission) = self.inner.controls.try_lock() else { return false; };
-        let provider_active = self.inner.host.has_active_work();
+        let provider_active = self.inner.host.has_active_work()
+            || self.inner.host.background_tasks().is_some_and(|tasks| tasks["running"].as_u64().unwrap_or(0) > 0);
         let state = self.inner.state.lock().unwrap();
         if provider_active || state.busy || !state.prompts.is_empty() || !state.clients.is_empty()
             || self.inner.stopping.load(Ordering::Acquire) { return false; }
@@ -464,10 +502,17 @@ impl Inner {
         let seq = state.next_seq;
         let Some(next) = seq.checked_add(1) else { return; };
         state.next_seq = next;
+        if event["type"] == "background_tasks" {
+            // Each snapshot replaces the previous one. A long-running task
+            // reports for hours and must not push the conversation out of the ring.
+            if let Some(stale) = state.tasks_seq.replace(seq) { state.ring.retain(|(seq, _)| *seq != stale); }
+        }
         let frame = json!({"type":"event", "seq":seq, "turn":turn, "event":event});
         let bytes = encode_event(&frame);
         state.ring.push_back((seq, bytes.clone()));
-        while state.ring.len()>RING_CAPACITY||state.ring.iter().map(|(_,bytes)|bytes.len()).sum::<usize>()>MAX_RING_BYTES{state.ring.pop_front();}
+        while state.ring.len()>RING_CAPACITY||state.ring.iter().map(|(_,bytes)|bytes.len()).sum::<usize>()>MAX_RING_BYTES{
+            if let Some((evicted, _)) = state.ring.pop_front() { state.replay_from = evicted + 1; }
+        }
         state.clients.retain(|_, tx| tx.try_send(bytes.clone()).is_ok());
     }
 
@@ -485,6 +530,37 @@ impl Inner {
                     .ok().and_then(Result::ok));
             let display_failed=matches!(display,Some(None));
             let display=display.flatten().map(|text|doxa_input::event_display(&text));
+            let origin = peer_origin.clone();
+            inner.run_turn(turn, peer_origin, display, true, |emit| {
+                if display_failed{emit(json!({"type":"turn_refused","data":{"reason":"scrub","message":"Attachment prompt could not be scrubbed"}}));}
+                else{inner.host.prompt_with_images(&text, &images, origin.as_ref(), emit);}
+            });
+        });
+    }
+
+    /// Adopt a turn the provider started itself. Never blocks the caller: a
+    /// control call may hold admission while it waits for that same provider.
+    fn start_provider_turn(self: &Arc<Self>, events: Receiver<Value>) {
+        let inner = self.clone();
+        thread::spawn(move || {
+            let (turn, owned) = {
+                let _admission = inner.controls.lock().unwrap();
+                let mut state = inner.state.lock().unwrap();
+                let turn = format!("auto-r{:011}", state.next_turn_id);
+                state.next_turn_id += 1;
+                // A prompt admitted at the same moment already holds the session.
+                // Its host waits for this turn, so leave the busy state to it.
+                (turn, !std::mem::replace(&mut state.busy, true))
+            };
+            inner.run_turn(turn, None, None, owned, |emit| inner.host.run_provider_turn(events, emit));
+        });
+    }
+
+    /// Run one turn to its terminal event. `owned` turns release the session
+    /// and start the next queued prompt when they end.
+    fn run_turn(self: &Arc<Self>, turn: String, peer_origin: Option<PeerTurnOrigin>, display: Option<String>, owned: bool,
+        work: impl FnOnce(&mut dyn FnMut(Value))) {
+            let inner = self;
             // The terminal event is an idle/readiness boundary for clients.
             // Keep it until the host returns and the admission state advances;
             // otherwise a client can see turn_done and immediately have its
@@ -523,10 +599,7 @@ impl Inner {
                     inner.publish(Some(&turn), event);
                 }
             };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if display_failed{emit(json!({"type":"turn_refused","data":{"reason":"scrub","message":"Attachment prompt could not be scrubbed"}}));}
-                else{inner.host.prompt_with_images(&text, &images, peer_origin.as_ref(), &mut emit);}
-            }));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut emit)));
             let mut terminal = terminal.unwrap_or_else(|| if result.is_err() {
                 json!({"type":"turn_done", "data":{"is_error":true,"error":"host panicked"}})
             } else { json!({"type":"turn_done", "data":{}}) });
@@ -539,7 +612,7 @@ impl Inner {
             let next = {
                 let _admission = inner.controls.lock().unwrap();
                 let mut state = inner.state.lock().unwrap();
-                let next = if inner.stopping.load(Ordering::Acquire) {
+                let next = if !owned { None } else if inner.stopping.load(Ordering::Acquire) {
                     state.prompts.clear(); state.busy = false; None
                 } else if let Some(prompt) = state.prompts.pop_front() {
                     let turn = format!("{}r{:011}", if prompt.peer_origin.is_some() { "peer-" } else { "" }, state.next_turn_id);
@@ -563,7 +636,6 @@ impl Inner {
                     "peer_origin_data":prompt.peer_origin.as_ref().map(PeerTurnOrigin::to_value)}}));
                 inner.start_turn_images(prompt.text, turn, prompt.peer_origin, prompt.images, prompt.display_text);
             }
-        });
     }
 }
 
@@ -593,7 +665,7 @@ fn handle_client(inner: Arc<Inner>, stream: UnixStream) {
     let lore_scrub = inner.host.lore_scrub_status();
     let billing = inner.host.billing_snapshot();
     let lore_status = inner.host.lore_status();
-    let hello = {
+    let mut hello = {
         let state = inner.state.lock().unwrap();
         json!({"type":"hello", "proto":1, "doxa":inner.session.doxa_version,
             "session_id":inner.session.session_id, "model":state.model,
@@ -612,6 +684,10 @@ fn handle_client(inner: Arc<Inner>, stream: UnixStream) {
             "disabled_tools":lore_status.as_ref().and_then(|value|value["disabled_tools"].as_array().cloned()),
             "lore_enabled":inner.host.lore_enabled(),"lore_scrub":lore_scrub,"billing":billing,"account":inner.host.account_snapshot()})
     };
+    // Read after next_seq: a host stores a snapshot before it publishes it, so
+    // any change this misses is replayed from that cursor.
+    hello["background_tasks"] = inner.host.background_tasks().unwrap_or(Value::Null);
+    fit_background_tasks(&mut hello);
     if writer.set_write_timeout(Some(Duration::from_secs(2))).is_err() ||
         writer.write_all(&encode_reply(&hello)).is_err() { return; }
     let writer_thread = thread::spawn(move || {
@@ -698,8 +774,9 @@ fn attach_client_with_identity(inner: &Inner, id: u64, cursor: Option<u64>, tx: 
     let mut state = inner.state.lock().unwrap();
     if inner.stopping.load(Ordering::Acquire) { return false; }
     // Replay and registration are one atomic operation with publish.
-    if let (Some(requested), Some((oldest, _))) = (cursor, state.ring.front()) {
-        if requested < *oldest {
+    if let Some(requested) = cursor {
+        let oldest = state.replay_from;
+        if requested < oldest {
             // The gap advances the cursor before retained replay starts.
             let gap = json!({"type":"event","seq":oldest - 1,"turn":null,
                 "event":{"type":"replay_gap","data":{"from_seq":requested,"to_seq":oldest - 1}}});
@@ -857,6 +934,7 @@ fn handle_call(inner: &Arc<Inner>, tx: &FrameSender, frame: &Value) {
         let lore_scrub = inner.host.lore_scrub_status();
         let billing = inner.host.billing_snapshot();
         let lore_status = inner.host.lore_status();
+        let background_tasks = inner.host.background_tasks();
         let state = inner.state.lock().unwrap();
         (Ok(json!({"status":{"session_id":inner.session.session_id,"cwd":inner.session.cwd,
             "model":state.model,"permission_mode":state.permission_mode,
@@ -865,7 +943,7 @@ fn handle_call(inner: &Arc<Inner>, tx: &FrameSender, frame: &Value) {
             "can_set_permission_mode":can_set_permission_mode,"peer_tools_ready":peer_tools_ready,"isolation":inner.host.isolation_status(),
             "belief_count":lore_status.as_ref().and_then(|value|value["belief_count"].as_u64()),
             "disabled_tools":lore_status.as_ref().and_then(|value|value["disabled_tools"].as_array().cloned()),
-            "lore_enabled":inner.host.lore_enabled(),"lore_scrub":lore_scrub,"billing":billing,"account":inner.host.account_snapshot()}})), None)
+            "lore_enabled":inner.host.lore_enabled(),"lore_scrub":lore_scrub,"billing":billing,"account":inner.host.account_snapshot(),"background_tasks":background_tasks}})), None)
     } else if matches!(method,"set_isolation"|"isolation_migration_plan"|"verify_resume" | "checkpoint_for_migration"|"isolation_migration_stop") {
         let provider_active=inner.host.has_active_work();
         let idle = {
@@ -1000,6 +1078,16 @@ fn handle_call(inner: &Arc<Inner>, tx: &FrameSender, frame: &Value) {
 }
 
 fn send(tx: &FrameSender, frame: Value) -> bool { tx.try_send(encode_reply(&frame)).is_ok() }
+
+/// Drop task rows until the hello fits one frame. Pending inputs may already
+/// fill most of it, and an oversized hello would refuse the attach.
+fn fit_background_tasks(hello: &mut Value) {
+    while doxa_protocol::encode_line(hello, doxa_protocol::Direction::ServerToClient).is_err() {
+        let tasks = &mut hello["background_tasks"];
+        if tasks["tasks"].as_array_mut().and_then(Vec::pop).is_none() { return; }
+        tasks["omitted"] = json!(tasks["omitted"].as_u64().unwrap_or(0) + 1);
+    }
+}
 
 fn encode_reply(frame: &Value) -> Vec<u8> {
     if let Ok(bytes)=doxa_protocol::encode_line(frame,doxa_protocol::Direction::ServerToClient){bytes}else{
@@ -1240,6 +1328,113 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Reports one provider-started turn and records the prompts it receives.
+    struct SelfStartingHost { handler: Mutex<Option<ProviderEventHandler>>, prompts: Mutex<Vec<String>> }
+    impl Host for SelfStartingHost {
+        fn prompt(&self, text: &str, emit: &mut dyn FnMut(Value)) {
+            self.prompts.lock().unwrap().push(text.into());
+            emit(json!({"type":"turn_done","data":{}}));
+        }
+        fn call(&self, _: &str, _: &Value) -> Result<Value, String> { Ok(json!({})) }
+        fn set_provider_event_handler(&self, handler: ProviderEventHandler) -> bool {
+            *self.handler.lock().unwrap() = Some(handler); true
+        }
+        fn background_tasks(&self) -> Option<Value> { Some(json!({"running":1})) }
+    }
+
+    #[test]
+    fn provider_started_turn_holds_the_session_and_releases_queued_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(SelfStartingHost { handler: Mutex::new(None), prompts: Mutex::new(Vec::new()) });
+        let mut daemon = Daemon::bind(dir.path(), Session {
+            session_id: "self-started".into(), cwd: "/fixture".into(), model: None,
+            engine: "test".into(), doxa_version: "test".into(),
+        }, host.clone()).unwrap().start();
+        let wait = |what: &str, ready: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let handler = host.handler.lock().unwrap().clone().expect("installed at daemon start");
+        let (events, turn) = mpsc::sync_channel(8);
+        assert!(handler(ProviderEvent::Turn(turn)));
+        wait("a busy session", &|| daemon.has_active_work());
+        events.send(json!({"type":"text_delta","data":{"text":"follow-up"}})).unwrap();
+        assert_eq!(daemon.enqueue_peer_prompt("next".into(), "peer-1").unwrap(), ExternalPrompt::Queued);
+        assert!(host.prompts.lock().unwrap().is_empty(), "a prompt must wait for the provider's own turn");
+        events.send(json!({"type":"turn_done","data":{}})).unwrap();
+        drop(events);
+        wait("the queued prompt", &|| host.prompts.lock().unwrap().as_slice() == ["next"]);
+        wait("an idle session", &|| !daemon.has_active_work());
+        assert!(handler(ProviderEvent::Event(json!({"type":"background_tasks","data":{"running":1}}))));
+        let events: Vec<Value> = daemon.inner.state.lock().unwrap().ring.iter()
+            .map(|(_, bytes)| serde_json::from_slice(bytes).unwrap()).collect();
+        let turn_of = |kind: &str| events.iter().find(|frame| frame["event"]["type"] == kind).unwrap()["turn"].clone();
+        assert!(turn_of("text_delta").as_str().unwrap().starts_with("auto-r"));
+        assert!(turn_of("background_tasks").is_null(), "session state belongs to no turn");
+        daemon.shutdown();
+        assert!(!handler(ProviderEvent::Event(json!({"type":"background_tasks","data":{}}))), "a stopped daemon refuses activity");
+    }
+
+    #[test]
+    fn hello_restores_background_tasks_without_outgrowing_its_frame() {
+        struct TaskHost(Value);
+        impl Host for TaskHost {
+            fn prompt(&self, _: &str, _: &mut dyn FnMut(Value)) {}
+            fn call(&self, _: &str, _: &Value) -> Result<Value, String> { Ok(json!({})) }
+            fn background_tasks(&self) -> Option<Value> { Some(self.0.clone()) }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let rows: Vec<Value> = (0..30).map(|id| json!({"id":format!("a{id}"),"title":"t".repeat(900)})).collect();
+        let daemon = Daemon::bind(dir.path(), Session {
+            session_id: "task-hello".into(), cwd: "/fixture".into(), model: None,
+            engine: "test".into(), doxa_version: "test".into(),
+        }, Arc::new(TaskHost(json!({"running":30,"omitted":0,"tasks":rows})))).unwrap().start();
+        let hello = || -> Value {
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut BufReader::new(UnixStream::connect(daemon.socket_path()).unwrap()), &mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let full = hello();
+        assert_eq!(full["background_tasks"]["tasks"].as_array().unwrap().len(), 30);
+        // Pending approvals may fill most of the frame. The attach comes first.
+        daemon.inner.state.lock().unwrap().pending_inputs = vec![json!({"id":"p","title":"x".repeat(47 * 1024)})];
+        let tight = hello();
+        assert_eq!((tight["type"].as_str(), tight["pending_inputs"].as_array().unwrap().len()), (Some("hello"), 1));
+        let kept = tight["background_tasks"]["tasks"].as_array().unwrap().len();
+        assert!((1..30).contains(&kept), "{kept}");
+        assert_eq!((tight["background_tasks"]["running"].as_u64(), tight["background_tasks"]["omitted"].as_u64()),
+            (Some(30), Some(30 - kept as u64)));
+    }
+
+    #[test]
+    fn task_snapshots_never_push_the_conversation_out_of_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::bind(dir.path(), Session {
+            session_id: "task-ring".into(), cwd: "/fixture".into(), model: None,
+            engine: "test".into(), doxa_version: "test".into(),
+        }, Arc::new(NoopHost)).unwrap();
+        let snapshot = |running: usize| json!({"type":"background_tasks","data":{"running":running}});
+        let replay = |cursor: u64| -> Vec<Value> {
+            let (tx, rx) = frame_channel(CLIENT_QUEUE_CAPACITY);
+            assert!(attach_client(&daemon.inner, cursor + 1, Some(cursor), &tx));
+            std::iter::from_fn(|| rx.try_recv().ok()).map(|bytes| serde_json::from_slice(&bytes).unwrap()).collect()
+        };
+        // The superseded snapshot is the oldest entry. Losing it is not a gap.
+        daemon.inner.publish(None, snapshot(0));
+        daemon.inner.publish(None, json!({"type":"text_delta","data":{"text":"keep"}}));
+        for running in 1..=RING_CAPACITY * 2 { daemon.inner.publish(None, snapshot(running)); }
+        let frames = replay(0);
+        assert_eq!(frames.iter().map(|frame| frame["event"]["type"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["text_delta", "background_tasks"]);
+        assert_eq!(frames[1]["event"]["data"]["running"], RING_CAPACITY * 2);
+        // A real eviction still reports a gap.
+        for _ in 0..RING_CAPACITY { daemon.inner.publish(None, json!({"type":"text_delta","data":{"text":"more"}})); }
+        assert_eq!(replay(0)[0]["event"]["type"], "replay_gap");
     }
 
     #[test]

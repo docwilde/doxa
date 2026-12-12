@@ -200,6 +200,15 @@ impl Host for AccountTurnHost {
     fn isolation_status(&self)->Option<Value>{self.inner.isolation_status()}
     fn has_active_work(&self)->bool{self.inner.has_active_work()}
     fn peer_tools_ready(&self)->bool{self.inner.peer_tools_ready()}
+    fn set_provider_event_handler(&self, handler: doxa_runtime::ProviderEventHandler) -> bool {
+        // Each turn must reserve part of the allowance before it starts. A turn
+        // nobody prompted has no reservation, so it is refused.
+        self.inner.set_provider_event_handler(Arc::new(move |event| match event {
+            doxa_runtime::ProviderEvent::Turn(_) => false,
+            event => handler(event),
+        }))
+    }
+    fn background_tasks(&self) -> Option<Value> { self.inner.background_tasks() }
     fn set_session_tool_handler(&self,_handler:doxa_runtime::PeerToolHandler)->bool{false}
     fn set_peer_tool_handler(&self,handler:doxa_runtime::PeerToolHandler)->bool{self.inner.set_peer_tool_handler(handler)}
     fn can_set_model(&self)->bool{false}
@@ -272,6 +281,27 @@ mod tests {
             }
             assert_eq!(fixture.calls.load(Ordering::SeqCst),0,"{scenario}");
         }
+    }
+    struct SelfStartingHost(Mutex<Option<doxa_runtime::ProviderEventHandler>>);
+    impl Host for SelfStartingHost {
+        fn prompt(&self,_:&str,_:&mut dyn FnMut(Value)){}
+        fn call(&self,_:&str,_:&Value)->Result<Value,String>{Ok(json!({}))}
+        fn initial_model(&self)->Option<String>{Some("gpt-fixture".into())}
+        fn set_provider_event_handler(&self,handler:doxa_runtime::ProviderEventHandler)->bool{*self.0.lock().unwrap()=Some(handler);true}
+    }
+    #[test]
+    fn turns_nobody_prompted_never_use_the_allowance_but_task_updates_pass(){
+        let dir=private_temp();let inner=Arc::new(SelfStartingHost(Mutex::new(None)));
+        let host=AccountTurnHost::new(inner.clone(),dir.path().join("account/session.json"),identity(),2,false).unwrap();
+        let seen=Arc::new(AtomicUsize::new(0));let count=seen.clone();
+        assert!(host.set_provider_event_handler(Arc::new(move|event|{
+            assert!(matches!(event,doxa_runtime::ProviderEvent::Event(_)));count.fetch_add(1,Ordering::SeqCst);true
+        })));
+        let provider=inner.0.lock().unwrap().clone().unwrap();
+        let (_events,turn)=std::sync::mpsc::sync_channel(1);
+        assert!(!provider(doxa_runtime::ProviderEvent::Turn(turn)));
+        assert!(provider(doxa_runtime::ProviderEvent::Event(json!({"type":"background_tasks"}))));
+        assert_eq!(seen.load(Ordering::SeqCst),1);assert_eq!(host.allowance()["used"],0);
     }
     #[test]
     fn account_attempts_include_peer_attachment_compaction_refusal_and_error_without_refunds(){

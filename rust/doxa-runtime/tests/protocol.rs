@@ -889,6 +889,22 @@ fn detached_linger_preserves_running_and_queued_socket_work_then_closes_admissio
 }
 
 #[test]
+fn detached_linger_waits_for_background_tasks_without_reporting_a_busy_session() {
+    struct Tasks(AtomicUsize);
+    impl Host for Tasks {
+        fn background_tasks(&self) -> Option<Value> { Some(json!({"running":self.0.load(Ordering::Acquire)})) }
+        fn prompt(&self, _: &str, _: &mut dyn FnMut(Value)) {}
+        fn call(&self, _: &str, _: &Value) -> Result<Value, String> { Ok(json!({})) }
+    }
+    let dir = tempfile::tempdir().unwrap(); let host = Arc::new(Tasks(AtomicUsize::new(1)));
+    let mut handle = Daemon::bind(dir.path(), session(), host.clone()).unwrap().start();
+    assert!(!handle.has_active_work()); assert!(!handle.expire_if_detached_idle());
+    host.0.store(0, Ordering::Release);
+    assert!(handle.expire_if_detached_idle());
+    handle.shutdown();
+}
+
+#[test]
 fn detached_linger_refuses_hidden_provider_work_and_reattached_clients() {
     let dir = tempfile::tempdir().unwrap(); let work = Arc::new(LingerWork::new());
     work.provider_work.store(true, Ordering::Release);

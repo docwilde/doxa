@@ -718,9 +718,14 @@ pub fn render(snapshot: &TranscriptSnapshot) -> String {
             }
             continue;
         }
+        // A subagent's prompt and prose are neither the user's nor the
+        // session's. Its tool calls stay, as in the live view.
+        let subagent = record["parent_tool_use_id"].is_string();
         if kind == "user" {
             let mut prompt = String::new();
-            if let Some(text) = content.as_str() {
+            if subagent {
+                // Its tool results are still read below.
+            } else if let Some(text) = content.as_str() {
                 append_text(&mut prompt, text);
             } else if let Some(blocks) = content.as_array() {
                 for block in blocks {
@@ -773,6 +778,7 @@ pub fn render(snapshot: &TranscriptSnapshot) -> String {
         let turn = turns.last_mut().unwrap();
         for block in blocks {
             match block["type"].as_str() {
+                Some("text") if subagent => {}
                 Some("text") => append_text(&mut turn.answer, block["text"].as_str().unwrap_or("")),
                 Some("tool_use") => {
                     let name = tool_label(&block["name"]);
@@ -848,6 +854,25 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::process::Command;
+
+    #[test]
+    fn restored_view_keeps_subagent_prose_out_of_the_conversation() {
+        let record = |kind: &str, parent: Option<&str>, content: Value| serde_json::json!({"type":kind,
+            "parent_tool_use_id":parent,"message":{"role":kind,"content":content}}).to_string();
+        let text = |text: &str| serde_json::json!([{"type":"text","text":text}]);
+        let bytes = [
+            record("user", None, text("Check the parser")),
+            record("user", Some("tool-1"), text("SUBAGENT PROMPT")),
+            record("assistant", Some("tool-1"), serde_json::json!([{"type":"text","text":"SUBAGENT PROSE"},
+                {"type":"tool_use","id":"tool-2","name":"Grep","input":{}}])),
+            record("user", Some("tool-1"), serde_json::json!([{"type":"tool_result","tool_use_id":"tool-2","content":"3 hits"}])),
+            record("assistant", None, text("The parser is fine.")),
+        ].join("\n").into_bytes();
+        let view = render(&TranscriptSnapshot { bytes, earlier_bytes_omitted: false, ..Default::default() });
+        assert!(!view.contains("SUBAGENT"), "{view}");
+        assert_eq!(view.matches("**You:**").count(), 1);
+        assert!(view.contains("The parser is fine.") && view.contains("Tool: Grep started") && view.contains("Tool: Grep finished"), "{view}");
+    }
 
     fn resume_fixture(entry: &OfflineSession, python: &Path, root: &Path, claude: &Path) -> Result<LaunchOptions, &'static str> {
         resume_plan_in(entry, root, claude, &|| LoreClient::spawn(python, Duration::from_secs(3)), &|_|Err("Select the original private Router config in Settings before continuing"))
