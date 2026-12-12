@@ -163,7 +163,9 @@ impl BudgetHost {
             if event["type"] == "turn_done" {
                 terminal_seen = true;
                 let cost = match self.pricing {
-                    None => event["data"]["cost_usd"].as_f64(),
+                    // Claude can start turns itself, which no limit admitted.
+                    None => event["data"]["cost_usd"].as_f64()
+                        .map(|cost| cost + event["data"]["background_cost_usd"].as_f64().unwrap_or(0.0)),
                     Some(price) => {
                         let data = &event["data"];
                         let model_ok = data["model"].as_str()
@@ -308,6 +310,21 @@ mod tests {
         assert_eq!(events[2]["type"], "turn_refused");
         assert_eq!(events[2]["data"]["spent_usd"], 1.2);
         assert_eq!(events[2]["data"]["ceiling_usd"], 1.0);
+    }
+    #[test]
+    fn turns_claude_started_itself_count_against_the_limit() {
+        struct WithBackground;
+        impl Host for WithBackground {
+            fn prompt(&self, _: &str, emit: &mut dyn FnMut(Value)) {
+                emit(json!({"type":"turn_done","data":{"cost_usd":0.25,"background_cost_usd":0.5}}));
+            }
+            fn call(&self, _: &str, _: &Value) -> Result<Value, String> { Ok(json!({})) }
+        }
+        let host = BudgetHost::new(Arc::new(WithBackground), 0.7);
+        let mut events = Vec::new();
+        for _ in 0..2 { host.prompt("hello", &mut |event| events.push(event)); }
+        assert_eq!(events[1]["type"], "turn_refused");
+        assert_eq!(events[1]["data"]["spent_usd"], 0.75);
     }
     struct SelfStartingHost(std::sync::Mutex<Option<doxa_runtime::ProviderEventHandler>>);
     impl Host for SelfStartingHost {

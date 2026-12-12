@@ -32,7 +32,7 @@ fn run_case(case: &str) {
             (format!("{safe}{}", &inactive[..split]), format!("{} password=\"synthetic phrase\" End.", &inactive[split..]))
         }
         "uncertain" => (safe.to_owned(), "password=\"unfinished synthetic span".into()),
-        "overflow" => (safe.to_owned(), "x".repeat(8193)),
+        "overflow" => (safe.to_owned(), "word.".repeat(1700)),
         _ => (safe.to_owned(), "Completed second paragraph.".into()),
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -99,7 +99,8 @@ fn run_case(case: &str) {
         if value["event"]["type"] == "turn_done" { break value["event"]["data"].clone(); }
     };
     assert!(!visible.contains(&inactive)); assert!(!visible.contains("synthetic phrase"));
-    if matches!(case, "incomplete" | "uncertain" | "overflow") {
+    assert!(!visible.contains("unfinished synthetic"), "{visible}");
+    if case == "incomplete" {
         assert_eq!(completion["is_error"], true);
         assert_eq!(fs::read(transcript(root)).ok(), history_before, "failed stream committed private replay");
     } else {
@@ -111,6 +112,12 @@ fn run_case(case: &str) {
         let paired: Value = serde_json::from_slice(&fs::read(transcript(root)).unwrap()).unwrap();
         let content = paired["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
         assert_eq!(visible, content, "final response was duplicated or omitted");
+        match case {
+            "uncertain" => assert!(visible.contains("[REDACTED:") && [transcript(root), transcript(root).with_file_name("stream-session.jsonl")].iter()
+                .all(|saved| !fs::read_to_string(saved).unwrap().contains("unfinished synthetic")), "{visible}"),
+            "overflow" => assert!(visible.ends_with(&"word.".repeat(1700))),
+            _ => {}
+        }
     }
     send(&mut socket, json!({"type":"call","id":2,"method":"stop","params":{}}));
     server.join().unwrap();
@@ -118,8 +125,8 @@ fn run_case(case: &str) {
 #[test] fn native_text_arrives_before_sse_completion_without_final_duplication() { run_case("plain"); }
 #[test] fn split_saved_key_and_canonical_secret_never_reach_native_text() { run_case("split-secret"); }
 #[test] fn incomplete_stream_does_not_commit_history() { run_case("incomplete"); }
-#[test] fn uncertain_lexical_span_fails_closed_without_history_commit() { run_case("uncertain"); }
-#[test] fn overflowing_lexical_span_cancels_without_history_commit() { run_case("overflow"); }
+#[test] fn secret_behind_an_unclosed_quote_is_hidden_and_the_turn_completes() { run_case("uncertain"); }
+#[test] fn very_long_word_is_shown_and_the_turn_completes() { run_case("overflow"); }
 
 #[test]
 fn glm_account_startup_and_status_are_cached_and_monitor_is_explicit() {

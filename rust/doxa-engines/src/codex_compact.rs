@@ -95,8 +95,9 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?; file.sync_all()
 }
 impl CompactGate {
-    /// `directory` is a fresh, private DOXA-owned session directory. The native
-    /// daemon executable is pinned by digest, never from a plugin import path.
+    /// `directory` is a fresh, private DOXA-owned session directory. The running
+    /// daemon is pinned there by digest, never from a plugin import path.
+    /// `executable` only says where it was installed.
     pub fn prepare(directory: &Path, executable: &Path, codex_home: &Path, cwd: &Path, session_id: &str, version: &str) -> io::Result<Self> {
         Self::prepare_with_memory(directory, executable, codex_home, cwd, session_id, version, true)
     }
@@ -110,28 +111,27 @@ impl CompactGate {
         let directory_meta = fs::symlink_metadata(directory)?;
         let directory_identity = (directory_meta.dev(), directory_meta.ino());
         let manifest = directory.join("compact-session.json");
-        let source = fs::canonicalize(executable)?;
-        let running=fs::metadata("/proc/self/exe")?;
-        let executable_digest = crate::compact_hook::executable_digest(&source)?;
+        let source = fs::canonicalize(executable);
+        let mut running=fs::File::open("/proc/self/exe")?;
+        let running_meta=running.metadata()?;
         let executable=directory.join("native-carrier");
-        match fs::hard_link(&source,&executable){
-            Ok(())=>{
-                let pinned=fs::metadata(&executable)?;
-                if (pinned.dev(),pinned.ino())!=(running.dev(),running.ino()){
-                    let _=fs::remove_file(&executable);return Err(io::Error::other("native executable changed before pinning"));
-                }
-            },
-            Err(error) if error.raw_os_error()==Some(libc::EXDEV)=>{
-                let mut input=fs::File::open(&source)?;let pinned=input.metadata()?;
-                if (pinned.dev(),pinned.ino())!=(running.dev(),running.ino()){return Err(io::Error::other("native executable changed before pinning"));}
-                let mut output=fs::OpenOptions::new().write(true).create_new(true).mode(0o700).custom_flags(libc::O_NOFOLLOW).open(&executable)?;
-                if let Err(error)=io::copy(&mut input,&mut output).and_then(|_|output.sync_all()) {let _=fs::remove_file(&executable);return Err(error);}
-            },Err(error)=>return Err(error),
+        let linked=source.and_then(|source|fs::hard_link(source,&executable)).is_ok();
+        let same=linked && fs::symlink_metadata(&executable).is_ok_and(|meta|(meta.dev(),meta.ino())==(running_meta.dev(),running_meta.ino()));
+        if linked && !same {fs::remove_file(&executable)?;}
+        if !same {
+            // Another file system, or an update has replaced the installed
+            // file: copy the program that is running.
+            let mut output=fs::OpenOptions::new().write(true).create_new(true).mode(0o700).custom_flags(libc::O_NOFOLLOW).open(&executable)?;
+            if let Err(error)=io::copy(&mut running,&mut output).and_then(|_|output.sync_all()) {let _=fs::remove_file(&executable);return Err(error);}
         }
         let carrier=fs::metadata(&executable)?;let carrier_identity=(carrier.dev(),carrier.ino());
-        if crate::compact_hook::executable_digest(&executable)?!=executable_digest{
-            let _=fs::remove_file(&executable);return Err(io::Error::other("native carrier digest changed"));
-        }
+        let executable_digest = (|| {
+            use io::Seek;
+            let mut hasher=Sha256::new();running.rewind()?;io::copy(&mut running,&mut hasher)?;
+            let expected=format!("{:x}",hasher.finalize());
+            if crate::compact_hook::executable_digest(&executable)?!=expected {return Err(io::Error::other("native carrier digest changed"));}
+            Ok(expected)
+        })().inspect_err(|_| {let _=fs::remove_file(&executable);})?;
         let command = [executable.display().to_string(), "__codex-precompact".into(), manifest.display().to_string(), executable_digest.clone()]
             .iter().map(|s| shell_quote(s)).collect::<Vec<_>>().join(" ");
         let normalized = json!({"event_name":"pre_compact","matcher":MATCHER,"hooks":[{
@@ -175,7 +175,7 @@ impl CompactGate {
     /// to this session's host gate; it cannot launch host commands or read LORE.
     pub fn isolate_hook(&mut self) -> io::Result<()> {
         let manifest = self.manifest.clone();
-        let executable = fs::canonicalize(std::env::current_exe()?)?;
+        let executable = fs::canonicalize(self.directory.join("native-carrier"))?;
         let broker = doxa_isolation::broker::HookBroker::start(move |event, _| {
             let result = crate::compact_hook::review(&manifest, &event, |metadata| {
                 let deadline = std::time::Instant::now() + crate::review_worker::REVIEW_TIMEOUT;
@@ -341,6 +341,32 @@ mod tests {
         assert_eq!(descriptor["provider_thread"], "provider-thread");
         let run = json!({"eventName":"preCompact","source":"sessionFlags","sourcePath":"/<session-flags>/config.toml","handlerType":"command","executionMode":"sync","status":"failed"});
         assert_eq!(gate.observe_completion(&run), ReviewOutcome::Failed); assert!(!gate.verified());
+    }
+    #[test]
+    fn a_program_replaced_by_an_update_is_still_pinned_and_started() {
+        const CHILD:&str="DOXA_TEST_REPLACED_PROGRAM";
+        let program=std::env::current_exe().unwrap();
+        if std::env::var_os(CHILD).is_none() {
+            let dir=tempfile::tempdir().unwrap();let installed=dir.path().join("installed");
+            fs::hard_link(&program,&installed).or_else(|_|fs::copy(&program,&installed).map(drop)).unwrap();
+            let run=std::process::Command::new(&installed).env(CHILD,"1")
+                .args(["--exact","codex_compact::tests::a_program_replaced_by_an_update_is_still_pinned_and_started"]).output().unwrap();
+            assert!(run.status.success(),"{}",String::from_utf8_lossy(&run.stdout));
+            return;
+        }
+        let update=program.with_extension("new");
+        fs::write(&update,"#!/bin/sh\nexit 9\n").unwrap();fs::rename(&update,&program).unwrap();
+        let own=crate::review_worker::own_executable().unwrap();
+        assert!(std::process::Command::new(&own).arg("--list").output().unwrap().status.success());
+        let dir=tempfile::tempdir().unwrap();
+        // The path from before the update names a different program by now.
+        for installed in [&own,&program] {
+            let root=dir.path().join(installed.file_name().unwrap());fs::create_dir(&root).unwrap();
+            fs::set_permissions(&root,fs::Permissions::from_mode(0o700)).unwrap();
+            let gate=CompactGate::prepare(&root,installed,Path::new("/fixture/codex"),Path::new("/fixture/project"),"doxa-session",SUPPORTED_VERSION).unwrap();
+            assert_eq!(fs::read(root.join("native-carrier")).unwrap(),fs::read("/proc/self/exe").unwrap());
+            gate.pinned_carrier().unwrap();
+        }
     }
     #[test]
     fn cleanup_does_not_remove_a_replaced_native_carrier(){

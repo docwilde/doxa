@@ -728,6 +728,14 @@ mod tests {
     }
 
     #[test]
+    fn transcript_says_which_request_doxa_denied_and_why() {
+        let mut app = app(&["s"]);
+        event(&mut app, "s", "needs_input_refused", json!({"id":"r","tool_name":"Write","reason":"it is too large to review"}));
+        assert!(app.sessions[0].transcript.contains("Request denied by DOXA: Write · it is too large to review"), "{}", app.sessions[0].transcript);
+        assert!(app.input_requests.is_empty());
+    }
+
+    #[test]
     fn hostile_rows_cannot_draw_outside_their_line_or_loop() {
         let mut app = app(&["s"]);
         let mut escape = task("a1", Some("a2"), "agent", "Line\u{1b}[2J\nbreak", "running");

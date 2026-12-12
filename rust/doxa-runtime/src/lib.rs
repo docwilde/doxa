@@ -22,6 +22,9 @@ const CLIENT_QUEUE_CAPACITY: usize = 1024;
 const MAX_RING_BYTES:usize=RING_CAPACITY*MAX_FRAME_BYTES;
 const MAX_CLIENT_QUEUE_BYTES:usize=CLIENT_QUEUE_CAPACITY*MAX_FRAME_BYTES;
 const MAX_PEER_PENDING_BYTES:usize=256*1024;
+/// Requests waiting for an answer. Every client gets all of them in one frame.
+const MAX_PENDING_BYTES: usize = 48 * 1024;
+const MAX_PENDING: usize = 8;
 const PROMPT_QUEUE_CAPACITY: usize = 8;
 const QUEUE_PREVIEW_CHARS: usize = 120;
 const MAX_CONNECTIONS: usize = 64;
@@ -463,7 +466,7 @@ fn remove_owned_socket(path: &Path, inode: u64) {
 }
 
 impl Inner {
-    fn publish(&self, turn: Option<&str>, event: Value) {
+    fn publish(&self, turn: Option<&str>, mut event: Value) {
         let mut state = self.state.lock().unwrap();
         if event["type"] == "model_changed" {
             if let Some(model) = event["data"]["model"].as_str().filter(|s| !s.is_empty() && !s.chars().any(char::is_control)) { state.model = Some(model.to_owned()); }
@@ -476,18 +479,28 @@ impl Inner {
             Some("needs_input") => {
                 let data = &event["data"];
                 if let Some(id) = data["id"].as_str() {
-                    if state.pending_inputs.iter().any(|item| item["id"].as_str() == Some(id) && item != data) {
-                        // A provider reused an answer ID for changed content.
-                        // No client may approve the earlier snapshot.
-                        state.pending_inputs_complete = false;
-                    }
+                    // A provider reused an answer ID for changed content.
+                    // No client may approve either version.
+                    let changed = state.pending_inputs.iter().any(|item| item["id"].as_str() == Some(id) && item != data);
                     state.pending_inputs.retain(|item| item["id"].as_str() != Some(id));
                     let peer=doxa_protocol::large_peer::pending_peer_send(data);
                     let bytes = state.pending_inputs.iter().filter(|item|doxa_protocol::large_peer::pending_peer_send(item)==peer).map(|item|item.to_string().len()).sum::<usize>();
-                    let cap=if peer{MAX_PEER_PENDING_BYTES}else{48*1024};
-                    if state.pending_inputs.len() < 8 && bytes.saturating_add(data.to_string().len()) <= cap {
+                    let cap=if peer{MAX_PEER_PENDING_BYTES}else{MAX_PENDING_BYTES};
+                    let size = data.to_string().len();
+                    let reason = if changed { Some("it changed while it was waiting for an answer") }
+                        else if size > cap { Some("it is too large to review") }
+                        else if state.pending_inputs.len() >= MAX_PENDING || bytes.saturating_add(size) > cap {
+                            Some("too many requests are waiting for an answer") }
+                        else { None };
+                    if let Some(reason) = reason {
+                        // Nobody can review it, so it is denied and the other
+                        // requests of this turn stay answerable.
+                        self.deny_unreviewable(id);
+                        let name = data["tool_name"].as_str().unwrap_or("").chars().take(200).collect::<String>();
+                        event = json!({"type":"needs_input_refused","data":{"id":id,"tool_name":name,"reason":reason}});
+                    } else {
                         state.pending_inputs.push(data.clone());
-                    } else { state.pending_inputs_complete = false; }
+                    }
                 } else { state.pending_inputs_complete = false; }
             }
             Some("needs_input_resolved") => {
@@ -514,6 +527,15 @@ impl Inner {
             if let Some((evicted, _)) = state.ring.pop_front() { state.replay_from = evicted + 1; }
         }
         state.clients.retain(|_, tx| tx.try_send(bytes.clone()).is_ok());
+    }
+
+    /// The provider may be waiting for this event to be delivered, so it gets
+    /// the answer from another thread.
+    fn deny_unreviewable(&self, id: &str) {
+        let host = self.host.clone();
+        // Each engine reads the fields it knows for "no".
+        let answer = json!({"id":id,"answer":{"decision":"deny","declined":true,"cancelled":true,"unreviewable":true}});
+        thread::spawn(move || { let _ = host.call("answer_needs_input", &answer); });
     }
 
     fn start_turn(self: &Arc<Self>, text: String, turn: String, peer_origin: Option<PeerTurnOrigin>) {

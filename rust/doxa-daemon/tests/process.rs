@@ -1957,6 +1957,81 @@ fn claude_legacy_resume_requires_owned_provider_and_lore_source_then_verifies_li
     send(&mut socket,json!({"type":"call","id":2,"method":"stop","params":{}}));claude_receive_until(&mut reader,|f|f["id"]==2);wait_until(||process.exited());
 }
 
+/// A turn that failed, was interrupted or lost its CLI must not lock the
+/// session, and it comes back in the permission mode it was closed in.
+#[test]
+fn claude_session_reopens_after_a_bad_turn_in_the_mode_it_was_closed_in() {
+    for ending in ["fail","interrupt","exit"] {
+        let dir=tempfile::tempdir().unwrap();fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.path().join("provider-context.json"),json!({"totalTokens":123,"maxTokens":1_000_000,"model":"opus"}).to_string()).unwrap();
+        let script=dir.path().join("claude-reopen.py");
+        claude_fixture(&script,"root.joinpath('args.json').write_text(json.dumps(args))",r#"if frame['type']=='user':
+  emit({'type':'system','subtype':'init','session_id':session,'model':model})
+  task=frame['message']['content']
+  emit({'type':'assistant','session_id':session,'message':{'role':'assistant','content':[{'type':'text','text':'reply to '+task+'. '}]}})
+  delta('reply to '+task+'. ')
+  if task=='fail': result(True)
+  elif task=='exit': os._exit(1)
+  elif task!='interrupt': result()
+"#);
+        let mut process=Process::start_claude(dir.path(),&script);
+        let (mut reader,mut socket)=process.connect();receive(&mut reader);send(&mut socket,json!({"type":"attach","cursor":null}));
+        send(&mut socket,json!({"type":"call","id":1,"method":"set_permission_mode","params":{"mode":"auto"}}));
+        assert_eq!(claude_receive_until(&mut reader,|f|f["id"]==1)["ok"],true);
+        send(&mut socket,json!({"type":"prompt","id":2,"text":ending}));
+        if ending=="interrupt" {
+            claude_receive_until(&mut reader,|f|f["event"]["type"]=="text_delta");
+            send(&mut socket,json!({"type":"call","id":3,"method":"interrupt","params":{}}));
+        }
+        assert_eq!(claude_receive_until(&mut reader,|f|f["event"]["type"]=="turn_done")["event"]["data"]["is_error"],true,"{ending}");
+        let mode=if ending=="exit" {"auto"} else {
+            send(&mut socket,json!({"type":"call","id":4,"method":"set_permission_mode","params":{"mode":"default"}}));
+            assert_eq!(claude_receive_until(&mut reader,|f|f["id"]==4)["ok"],true);"default"
+        };
+        send(&mut socket,json!({"type":"call","id":5,"method":"stop","params":{}}));claude_receive_until(&mut reader,|f|f["id"]==5);wait_until(||process.exited());
+        let transcript=fs::read_to_string(native_transcript(dir.path(),&format!("{CLAUDE_SESSION}.jsonl"))).unwrap();
+        assert!(transcript.contains(&format!("reply to {ending}. ")),"{transcript}");
+
+        let mut child=daemon_command().args(["--runtime-dir",dir.path().to_str().unwrap(),"--cwd",dir.path().to_str().unwrap(),"--session-id",CLAUDE_SESSION,"--engine","claude","--claude-bin",script.to_str().unwrap(),"--resume","true","--linger","10"])
+            .env("DOXA_HOME",dir.path().join("home")).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        let registry=dir.path().join("registry").join(format!("{CLAUDE_SESSION}.json"));wait_for_registry(&mut child,&registry);
+        let mut process=Process{child,registry,socket:PathBuf::new()};process.socket=process.entry()["daemon_socket"].as_str().unwrap().into();
+        let (mut reader,mut socket)=process.connect();
+        assert_eq!(receive(&mut reader)["permission_mode"],mode,"{ending}");
+        let args:Vec<String>=serde_json::from_slice(&fs::read(dir.path().join("args.json")).unwrap()).unwrap();
+        assert!(args.iter().any(|arg|arg=="--resume"),"{args:?}");
+        send(&mut socket,json!({"type":"attach","cursor":null}));send(&mut socket,json!({"type":"prompt","id":6,"text":"go on"}));
+        let done=claude_receive_until(&mut reader,|f|f["event"]["type"]=="turn_done");assert_eq!(done["event"]["data"]["is_error"],false,"{done}");
+        send(&mut socket,json!({"type":"call","id":7,"method":"stop","params":{}}));claude_receive_until(&mut reader,|f|f["id"]==7);wait_until(||process.exited());
+    }
+}
+
+#[test]
+fn claude_hears_that_a_large_request_was_denied_and_the_turn_goes_on() {
+    let dir=tempfile::tempdir().unwrap();let script=dir.path().join("claude-large-request.py");
+    claude_fixture(&script,"",r#"if frame['type']=='user':
+  for name,size in [('small',10),('large',50*1024)]:
+   emit({'type':'control_request','request_id':name,'request':{'subtype':'can_use_tool','tool_name':'Write','tool_use_id':name,'input':{'file_path':name,'content':'word '*(size//5)}}})
+ elif frame['type']=='control_response':
+  reply=frame['response'];root.joinpath(reply['request_id']+'.json').write_text(json.dumps(reply['response']))
+  if reply['request_id']=='small': result()
+"#);
+    let mut process=Process::start_claude(dir.path(),&script);let (mut reader,mut socket)=process.connect();receive(&mut reader);
+    send(&mut socket,json!({"type":"attach","cursor":null}));send(&mut socket,json!({"type":"prompt","id":1,"text":"write"}));
+    let shown=claude_receive_until(&mut reader,|f|f["event"]["type"]=="needs_input");assert_eq!(shown["event"]["data"]["id"],"small");
+    let refused=claude_receive_until(&mut reader,|f|f["event"]["type"]=="needs_input_refused");
+    assert_eq!(refused["event"]["data"],json!({"id":"large","tool_name":"Write","reason":"it is too large to review"}));
+    wait_until(||dir.path().join("large.json").exists());
+    claude_receive_until(&mut reader,|f|f["event"]["type"]=="needs_input_resolved");
+    send(&mut socket,json!({"type":"call","id":2,"method":"answer_needs_input","params":{"id":"small","answer":{"decision":"allow"}}}));
+    let reply=claude_receive_until(&mut reader,|f|f["id"]==2);assert_eq!((&reply["ok"],&reply["applied"]),(&json!(true),&json!(true)),"{reply}");
+    claude_receive_until(&mut reader,|f|f["event"]["type"]=="turn_done");
+    let answer=|name:&str|->Value {serde_json::from_slice(&fs::read(dir.path().join(format!("{name}.json"))).unwrap()).unwrap()};
+    assert_eq!(answer("large")["behavior"],"deny");assert!(answer("large")["message"].as_str().unwrap().contains("too large"),"{}",answer("large"));
+    assert_eq!(answer("small")["behavior"],"allow");
+    send(&mut socket,json!({"type":"call","id":3,"method":"stop","params":{}}));claude_receive_until(&mut reader,|f|f["id"]==3);wait_until(||process.exited());
+}
+
 #[test]
 fn claude_controls_verify_effective_settings_and_broadcast_changes() {
     let dir=tempfile::tempdir().unwrap();let script=dir.path().join("claude-controls");

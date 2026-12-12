@@ -73,7 +73,7 @@ impl AgentTools {
 pub fn mcp_overrides( cwd: &str, session_id: &str, enabled: bool) -> Vec<String> {
     let quote = |value: &str| serde_json::to_string(value).unwrap();
     let mut values = vec![
-        format!("mcp_servers.doxa.command={}", quote(&std::env::current_exe().expect("daemon executable").to_string_lossy())),
+        format!("mcp_servers.doxa.command={}", quote(&doxa_engines::review_worker::own_executable().expect("daemon executable").to_string_lossy())),
         "mcp_servers.doxa.args=[\"__mcp\"]".into(),
         "mcp_servers.doxa.default_tools_approval_mode=\"approve\"".into(),
         "mcp_servers.doxa.enabled=true".into(),

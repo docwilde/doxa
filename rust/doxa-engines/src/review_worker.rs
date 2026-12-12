@@ -29,6 +29,24 @@ fn metadata_bytes(metadata: &Value, engine: &str, timeout: Duration) -> io::Resu
     Ok(raw)
 }
 
+/// This process's own program, to start it again.
+///
+/// An update replaces the file. From then on Linux reports a path that ends in
+/// " (deleted)" and cannot be started, while `/proc/<pid>/exe` names the running
+/// program for as long as this process lives.
+pub fn own_executable() -> io::Result<PathBuf> {
+    let path = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let running = std::fs::metadata("/proc/self/exe")?;
+        if !std::fs::metadata(&path).is_ok_and(|file| (file.dev(), file.ino()) == (running.dev(), running.ino())) {
+            return Ok(format!("/proc/{}/exe", std::process::id()).into());
+        }
+    }
+    Ok(path)
+}
+
 /// Spawn an independent supervisor whose stdin remains a parent-liveness pipe.
 /// EOF (including parent SIGKILL) makes it stop and reap its review worker group.
 /// `executable` must dispatch `__review-supervisor` to [`supervise`].

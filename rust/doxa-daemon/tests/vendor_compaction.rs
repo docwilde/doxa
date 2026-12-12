@@ -194,7 +194,9 @@ fn reviewed_managed_compaction_preserves_originals_and_review_refusal_keeps_sess
         fs::write(&worker,format!("#!/bin/sh\n[ \"$1\" = review-worker ] || exit 7\ncat > \"$REVIEW_CAPTURE\"\nexit {}\n",if approved{0}else{1})).unwrap();
         fs::set_permissions(&worker,fs::Permissions::from_mode(0o700)).unwrap();
         let (endpoint,server)=serve(if approved{vec!["original assistant","MANAGED-SUMMARY-FIXTURE","followup assistant"]}else{vec!["original assistant","followup assistant"]});
-        let mut daemon=Daemon(Command::new(env!("CARGO_BIN_EXE_doxa-daemon")).env_clear()
+        let installed=root.join("doxa-daemon-rs");
+        fs::hard_link(env!("CARGO_BIN_EXE_doxa-daemon"),&installed).or_else(|_|fs::copy(env!("CARGO_BIN_EXE_doxa-daemon"),&installed).map(drop)).unwrap();
+        let mut daemon=Daemon(Command::new(&installed).env_clear()
             .args(["--runtime-dir",root.to_str().unwrap(),"--cwd",root.to_str().unwrap(),"--session-id","vendor-compaction","--engine","deepseek","--model","deepseek-flash","--vendor-endpoint",&endpoint,"--linger","20"])
             .env("PATH","/usr/bin:/bin").env("HOME",root.join("home")).env("DOXA_HOME",root.join("doxa"))
             .env("LORE_ROOT",root.join("lore")).env("LORE_PROJECTS_DIR",root.join("projects")).env("LORE_SKILLS_DIR",root.join("skills"))
@@ -209,8 +211,12 @@ fn reviewed_managed_compaction_preserves_originals_and_review_refusal_keeps_sess
         send(&mut socket,json!({"type":"prompt","id":1,"text":"original user"}));assert_eq!(done(&mut reader)["is_error"],false);
         let transcripts=transcript_dir(root);let original=fs::read(transcripts.join("vendor-compaction.jsonl")).unwrap();
         let messages=fs::read(transcripts.join("vendor-compaction.messages.json")).unwrap();
+        // An update replaces the installed file while the session goes on. Only
+        // Linux can still start the running program afterwards.
+        #[cfg(target_os="linux")]
+        {let update=root.join("update");fs::write(&update,"#!/bin/sh\nexit 9\n").unwrap();fs::rename(&update,&installed).unwrap();}
         send(&mut socket,json!({"type":"prompt","id":2,"text":"/compact"}));let compact=done(&mut reader);
-        assert_eq!(compact["is_error"],!approved);assert_eq!(compact["compaction_semantics"],"doxa_managed_summary");
+        assert_eq!(compact["is_error"],!approved,"{compact}");assert_eq!(compact["compaction_semantics"],"doxa_managed_summary");
         assert_eq!(compact["usage_complete"],true);assert!(compact["cost_usd"].as_f64().is_some());
         assert_eq!(fs::read(transcripts.join("vendor-compaction.jsonl")).unwrap(),original);
         assert_eq!(fs::read(transcripts.join("vendor-compaction.messages.json")).unwrap(),messages);

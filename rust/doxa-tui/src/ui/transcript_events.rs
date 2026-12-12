@@ -212,6 +212,7 @@ pub(super) fn structured_event(event_type: &str, data: &serde_json::Value) -> Op
         "peer_sent" => "Peer message sent".into(),
         "tool_disabled" => format!("Tool disabled: {} · {}", field("name"), field("reason")),
         "needs_input" => format!("Needs input: {} · {}", field("kind"), field("tool_name")),
+        "needs_input_refused" => format!("Request denied by DOXA: {} · {}", field("tool_name"), field("reason")),
         "needs_input_resolved" => "Input request resolved".into(),
         "turn_refused" => format!("Turn refused: {}", field("message")),
         "turn_started" if data["provider_started"] == true =>

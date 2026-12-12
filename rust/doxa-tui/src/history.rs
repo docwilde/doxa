@@ -505,7 +505,7 @@ fn resume_plan_in(entry: &OfflineSession, expected_root: &Path, claude_root: &Pa
                     return Err(kind.message());
                 }
             }
-            return Err("Codex thread record does not match this session");
+            return Err("the last turn of this session was cut off before it was saved");
         }
         let model = match state.get("model") {
             None | Some(Value::Null) => None,
@@ -1232,7 +1232,7 @@ for line in sys.stdin:
         blocked["continuation_failure"] = serde_json::json!("untrusted stored failure prose");
         fs::write(&record, blocked.to_string()).unwrap();
         assert_eq!(resume_fixture(&entry, &script, &root, &temp.path().join("cli-projects")).unwrap_err(),
-            "Codex thread record does not match this session");
+            "the last turn of this session was cut off before it was saved");
         fs::remove_file(&record).unwrap();
         symlink(temp.path().join("outside"), &record).unwrap();
         assert!(resume_fixture(&entry, &script, &root, &temp.path().join("cli-projects")).is_err());

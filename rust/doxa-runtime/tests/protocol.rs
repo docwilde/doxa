@@ -836,6 +836,53 @@ fn pending_input_snapshots_survive_replay_overflow_and_require_exact_review() {
     assert_eq!(host.0.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn a_request_nobody_can_review_is_denied_and_the_others_stay_answerable() {
+    struct Answers(Mutex<Vec<(String, bool)>>);
+    impl Host for Answers {
+        fn prompt(&self, _: &str, _: &mut dyn FnMut(Value)) {}
+        fn call(&self, method: &str, params: &Value) -> Result<Value, String> {
+            assert_eq!(method, "answer_needs_input");
+            self.0.lock().unwrap().push((params["id"].as_str().unwrap().into(), params["answer"]["decision"] == "allow"));
+            Ok(json!({}))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Answers(Mutex::new(Vec::new())));
+    let handle = Daemon::bind(dir.path(), session(), host.clone()).unwrap().start();
+    let (mut reader, mut writer) = connect(handle.socket_path());
+    let hello = recv(&mut reader);
+    send(&mut writer, json!({"type":"attach","cursor":hello["next_seq"]}));
+    let request = |id: &str, text: String| json!({"id":id,"kind":"permission","tool_name":"Write","input_summary":text});
+    let ask = |request: &Value| handle.publish(json!({"type":"needs_input","data":request}));
+    let denied = |id: &str| linger_wait(|| host.0.lock().unwrap().contains(&(id.to_owned(), false)));
+
+    let small = request("small", "echo reviewed".into());
+    ask(&small);
+    assert_eq!(recv(&mut reader)["event"]["data"], small);
+    ask(&request("large", "x".repeat(50 * 1024)));
+    let refused = recv(&mut reader)["event"].clone();
+    assert_eq!(refused, json!({"type":"needs_input_refused","data":{"id":"large","tool_name":"Write","reason":"it is too large to review"}}));
+    denied("large");
+
+    // The same ID with other content: neither version may be approved.
+    ask(&request("twice", "echo one".into())); recv(&mut reader);
+    ask(&request("twice", "echo two".into()));
+    assert_eq!(recv(&mut reader)["event"]["type"], "needs_input_refused");
+    denied("twice");
+
+    for index in 0..7 { ask(&request(&format!("more-{index}"), "echo".into())); recv(&mut reader); }
+    ask(&request("ninth", "echo".into()));
+    assert_eq!(recv(&mut reader)["event"]["data"]["reason"], "too many requests are waiting for an answer");
+    denied("ninth");
+
+    for (id, allowed) in [("large", false), ("twice", false), ("ninth", false), ("small", true)] {
+        send(&mut writer, json!({"type":"call","id":1,"method":"answer_needs_input","params":{"id":id,"answer":{"decision":"allow"}}}));
+        assert_eq!(recv(&mut reader)["ok"], allowed, "{id}");
+    }
+    assert_eq!(host.0.lock().unwrap().iter().filter(|(_, allowed)| *allowed).count(), 1);
+}
+
 struct LingerWork {
     permits: Mutex<usize>,
     released: Condvar,
