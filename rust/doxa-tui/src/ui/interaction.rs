@@ -20,6 +20,7 @@ use std::time::Instant;
 
 impl App {
     pub fn handle(&mut self, event: Event) -> bool {
+        self.commit_fold_scroll();
         let before = (
             self.active_group,
             self.groups[self.active_group]
@@ -1534,7 +1535,10 @@ impl App {
 
     pub(super) fn tool_sections_for_active(&self) -> Option<(String, usize)> {
         let id = self.groups[self.active_group].active_id()?.to_owned();
-        let transcript = &self.sessions.iter().find(|s| s.id == id)?.transcript;
+        let transcript = match self.task_view(&id) {
+            Some(view) => &view.transcript,
+            None => &self.sessions.iter().find(|s| s.id == id)?.transcript,
+        };
         let (_, sections) = transcript_tools::render(transcript, 80, None, None);
         Some((id, sections.len()))
     }
@@ -1609,6 +1613,8 @@ impl App {
                 self.selected_tool_sections.remove(&oldest);
             }
         }
+        let opens = !self.expanded_tool_sections.get(&id).is_some_and(|keys| keys.contains(&selected));
+        self.note_fold_toggle(&id, &selected, opens);
         let expanded = self.expanded_tool_sections.entry(id).or_default();
         if !expanded.remove(&selected) {
             if expanded.len() >= 64 {

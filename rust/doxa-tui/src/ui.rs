@@ -3,6 +3,7 @@ mod actions;
 mod auth_visibility;
 mod attachments;
 mod background_tasks;
+mod fold_scroll;
 pub(crate) mod task_views;
 mod bars;
 mod commands;
@@ -1786,6 +1787,7 @@ pub struct App {
     tool_scroll: u16,
     expanded_tool_sections: HashMap<String, HashSet<transcript_tools::FoldKey>>,
     tool_section_hover: Option<(String, transcript_tools::FoldKey)>,
+    fold_scroll: RefCell<fold_scroll::FoldScroll>,
     selected_tool_sections: HashMap<String, transcript_tools::FoldKey>,
     visible_tool_sections: RefCell<Vec<(Rect, usize, String, transcript_tools::FoldKey)>>,
     peer_map: PeerMap,
@@ -2106,6 +2108,7 @@ impl Default for App {
             tool_scroll: 0,
             expanded_tool_sections: HashMap::new(),
             tool_section_hover: None,
+            fold_scroll: RefCell::default(),
     selected_tool_sections: HashMap::new(),
             visible_tool_sections: RefCell::new(Vec::new()),
             peer_map: PeerMap::default(),

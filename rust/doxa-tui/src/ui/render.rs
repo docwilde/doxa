@@ -2425,7 +2425,7 @@ impl App {
             let (window, top) = transcript_window(
                 &cache[position].lines,
                 inner[1].height,
-                group.scroll,
+                self.painted_scroll(index, id, &cache[position], usize::from(inner[1].height), usize::from(activity_line.is_some())),
                 activity_line,
             );
             if show_welcome {

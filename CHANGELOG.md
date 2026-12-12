@@ -5,6 +5,14 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.98 — 2026-12-12
+
+**Tool calls**
+
+- Keep a long result or input folded inside an open tool call, as one line such as **`Result · 412 lines · Enter`**. Up to 20 rows still show at once.
+- Keep a fold's own line on screen when it opens or closes. Before, opening a long one jumped to its end.
+- Fix tool calls in a background task's tab not opening from the keyboard.
+
 ## 2.0.0-beta.97 — 2026-12-12
 
 **Live view of background tasks**
