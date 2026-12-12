@@ -5,6 +5,22 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.99 — 2026-12-12
+
+**Claude errors**
+
+- Say that a session's context is full and suggest **`/compact`** or a new session. Before, the turn failed with only **`Claude provider error: invalid_request`**.
+- Show Claude's own text for other failed answers too. DOXA dropped it when the answer carried an error code but no API error flag.
+
+**LORE**
+
+- Pin **LORE 0.62.40** for the native carrier, up from 0.62.39. It indexes the commands and MCP calls of Codex sessions in DOXA, with exit code and output.
+- Run **`lore-rs index --force`** once to add those from older sessions. DOXA's reviews keep using **`claude`**.
+
+**Not covered**
+
+- DOXA still blocks an automatic compaction without a notice when the LORE review before it fails, so a session can fill up unnoticed.
+
 ## 2.0.0-beta.98 — 2026-12-12
 
 **Approvals**
