@@ -2,16 +2,16 @@
 //! The transcript locates each section; live scrubbed tool cards supply its
 //! expanded details. Expansion changes only rendering.
 
-use std::{collections::HashSet, ops::Range, path::Path};
+use std::{collections::{HashMap, HashSet}, ops::Range, path::Path};
 
-use ratatui::{style::{Modifier, Style}, text::Line};
+use ratatui::{style::{Modifier, Style}, text::{Line, Span}};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use sha2::{Digest, Sha256};
 
 use crate::{markdown, theme};
 use super::transcript_roles::{self, Speaker};
-use super::tool_cards::ToolCard;
+use super::tool_cards::{Outcome, ToolCard};
 
 pub(super) const SHELL_PREFIX: &str = "\u{001e}DOXA_LOCAL_SHELL:";
 pub(super) const REASONING_PREFIX: &str = "\u{001e}DOXA_REASONING:";
@@ -244,14 +244,55 @@ fn is_tool_row(paragraph: &str) -> bool {
     [" started", " finished", " failed"].iter().any(|status| row.contains(status))
 }
 
-fn tool_name(row: &str) -> &str {
+/// A row's tool name and state. The first state word counts: what follows is
+/// the call's own input or output and can contain any of these words.
+fn tool_state(row: &str) -> (&str, Outcome) {
     let row = row.split_once(RESTORED_TOOL_PREFIX).map_or(row, |(display, _)| display);
     let row = row.split_once(TOOL_ID_PREFIX).map_or(row, |(display, _)| display);
     let row = row.strip_prefix("Tool: ").or_else(|| row.strip_prefix("[Tool: "))
         .unwrap_or("Tool");
-    row.split_once(" started").or_else(|| row.split_once(" finished"))
-        .or_else(|| row.split_once(" failed"))
-        .map(|(name, _)| name).unwrap_or_else(|| row.trim_end_matches(']'))
+    [(" started", Outcome::Running), (" finished", Outcome::Succeeded), (" failed", Outcome::Failed)]
+        .into_iter().filter_map(|(word, outcome)| row.find(word).map(|at| (at, outcome)))
+        .min_by_key(|(at, _)| *at)
+        .map_or_else(|| (row.trim_end_matches(']'), Outcome::Running), |(at, outcome)| (&row[..at], outcome))
+}
+
+fn tool_name(row: &str) -> &str { tool_state(row).0 }
+
+/// Group start, summary and streamed detail rows by their persisted call ID, so
+/// opening one call never opens its neighbours.
+fn group_calls<'a>(tools: Vec<&'a str>, section: &FoldKey) -> Vec<(String, Vec<&'a str>)> {
+    let mut calls: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut known: HashMap<String, usize> = HashMap::new();
+    for row in tools {
+        let (display, id) = tool_identity(row);
+        let id = id.unwrap_or_else(|| {
+            let (name, outcome) = tool_state(row);
+            if outcome != Outcome::Running && !display.starts_with("[Tool: ") {
+                if let Some((key, _)) = calls.iter().rev().find(|(_, rows)| tool_name(rows[0]) == name) {
+                    return key.clone();
+                }
+            }
+            format!("legacy:{section:?}:{}", calls.len())
+        });
+        if let Some(at) = known.get(&id) { calls[*at].1.push(row); }
+        else { known.insert(id.clone(), calls.len()); calls.push((id, vec![row])); }
+    }
+    calls
+}
+
+/// The live card knows best. A restored call, or one whose card was dropped,
+/// takes its state from the newest transcript row that has a result.
+fn call_outcome(card: Option<&ToolCard>, rows: &[&str]) -> Outcome {
+    card.map(ToolCard::outcome).filter(|outcome| *outcome != Outcome::Running).unwrap_or_else(|| rows.iter().rev()
+        .map(|row| tool_state(row).1).find(|outcome| *outcome != Outcome::Running).unwrap_or(Outcome::Running))
+}
+
+/// The accent used for other selected rows is too close to the failure red, so
+/// a selected call keeps its colour and gets a background instead.
+fn outcome_style(outcome: Outcome, selected: bool) -> Style {
+    let style = Style::default().fg(outcome.color());
+    if selected { style.bg(theme::HIGHLIGHT).add_modifier(Modifier::BOLD) } else { style }
 }
 
 fn display_tool_name(name: &str) -> String {
@@ -330,6 +371,15 @@ fn clip_header(text: &str, width: u16) -> String {
         cells += ch.width().unwrap_or(0);
         cells <= usize::from(width)
     }).collect()
+}
+
+fn clip_line(spans: Vec<Span<'static>>, width: u16) -> Line<'static> {
+    let mut left = usize::from(width);
+    Line::from(spans.into_iter().map(|span| {
+        let text = clip_header(&span.content, left as u16);
+        left -= text.width();
+        Span::styled(text, span.style)
+    }).filter(|span| !span.content.is_empty()).collect::<Vec<_>>())
 }
 
 fn append_markdown(lines: &mut Vec<Line<'static>>, links: &mut Vec<markdown::LinkRegion>,
@@ -451,56 +501,39 @@ fn render_turn(blocks: &mut Vec<Block<'_>>, lines: &mut Vec<Line<'static>>,
                 let index = section_index.expect("foldable blocks have an identity");
                 let index = FoldKey::Section(index);
                 sections.push(Section { index: index.clone(), line: lines.len(), height: 1 });
-                let calls = tools.iter().filter(|row| {
-                    let display = row.split_once(RESTORED_TOOL_PREFIX).map_or(**row, |(display, _)| display);
-                    display.contains(" started") || display.starts_with("[Tool: ")
-                }).count();
-                let count = if calls == 0 { tools.len() } else { calls };
+                let started = tools.iter().filter(|row| tool_state(row).1 == Outcome::Running).count();
+                let count = if started == 0 { tools.len() } else { started };
                 let open = expanded.is_some_and(|set| set.contains(&index));
                 let marker = if glyphs { if open { "▾" } else { "▸" } } else if open { "v" } else { ">" };
-                let summary = format!("{marker} {}{count} tool call{} · {} · Enter",
+                let summary = format!(" {marker} {}{count} tool call{} · {}",
                     if glyphs { "🛠 " } else { "" }, if count == 1 { "" } else { "s" }, display_tool_name(tool_name(tools[0])));
-                let summary = clip_header(&summary, width.saturating_sub(2));
-                let style = if selected.as_ref() == Some(&index) {
-                    Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme::SECONDARY)
-                };
-                lines.push(Line::styled(format!(" {summary}"), style));
+                let calls: Vec<_> = group_calls(tools, &index).into_iter().map(|(id, rows)| {
+                    let card = cards.iter().find(|card| card.id == id);
+                    let outcome = call_outcome(card, &rows);
+                    (id, rows, card, outcome)
+                }).collect();
+                let total = |wanted| calls.iter().filter(|(_, _, _, outcome)| *outcome == wanted).count();
+                let (failed, running) = (total(Outcome::Failed), total(Outcome::Running));
+                // Mixed and unfinished groups stay neutral; the red count says what failed.
+                let group = if failed == calls.len() { Outcome::Failed }
+                    else if failed == 0 && running == 0 { Outcome::Succeeded } else { Outcome::Running };
+                let chosen = selected.as_ref() == Some(&index);
+                let failures = if failed == 0 { String::new() } else { format!(" · {failed} failed") };
+                // A long tool name gives way before the failures do.
+                let room = width.saturating_sub((failures.width() + " · Enter".width()) as u16).max(1);
+                let mut header = vec![Span::styled(clip_header(&summary, room), outcome_style(group, chosen))];
+                if failed > 0 { header.push(Span::styled(failures, outcome_style(Outcome::Failed, chosen))); }
+                header.push(Span::styled(" · Enter", outcome_style(group, chosen)));
+                lines.push(clip_line(header, width));
                 if open {
-                    // Group start, summary and streamed detail rows by their persisted
-                    // call ID. Opening one call never opens its neighbours.
-                    let mut calls: Vec<(String, Vec<&str>)> = Vec::new();
-                    for row in tools {
-                        let (display, id) = tool_identity(row);
-                        let id = id.unwrap_or_else(|| {
-                            let name = tool_name(row);
-                            if !display.contains(" started") && !display.starts_with("[Tool: ") {
-                                if let Some((key, _)) = calls.iter().rev().find(|(_, rows)| tool_name(rows[0]) == name) {
-                                    return key.clone();
-                                }
-                            }
-                            format!("legacy:{index:?}:{}", calls.len())
-                        });
-                        if let Some((_, rows)) = calls.iter_mut().find(|(key, _)| *key == id) {
-                            rows.push(row);
-                        } else { calls.push((id, vec![row])); }
-                    }
-                    for (id, rows) in calls {
+                    for (id, rows, card, outcome) in calls {
                         let key = FoldKey::Tool(id.clone());
                         let call_open = expanded.is_some_and(|set| set.contains(&key));
                         sections.push(Section { index: key.clone(), line: lines.len(), height: 1 });
-                        let card = cards.iter().find(|card| card.id == id);
                         let name = card.map_or_else(|| tool_name(rows[0]), |card| card.name.as_str());
-                        let status = card.map_or_else(|| {
-                            let (display, _) = tool_identity(rows.last().copied().unwrap());
-                            (if display.contains(" failed") { "failed" }
-                            else if display.contains(" finished") { "finished" }
-                            else { "running" }).to_owned()
-                        }, |card| card.status());
-                        let style = if selected.as_ref() == Some(&key) {
-                            Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD)
-                        } else { Style::default().fg(theme::SECONDARY) };
+                        let status = card.filter(|card| card.outcome() == outcome)
+                            .map_or_else(|| outcome.label().to_owned(), ToolCard::status);
+                        let style = outcome_style(outcome, selected.as_ref() == Some(&key));
                         let label = format!("  {} {}{} · {status} · Enter",
                             if glyphs { if call_open { "▾" } else { "▸" } } else if call_open { "v" } else { ">" },
                             if glyphs { "🛠 " } else { "" }, display_tool_name(name));
@@ -1065,6 +1098,77 @@ mod tests {
         assert!(visible.contains("long result"));
         assert!(!visible.contains(TOOL_ID_PREFIX));
         assert!(!visible.contains("finished · short"));
+    }
+
+    /// Every colour on the one row that contains `text`.
+    fn colors(lines: &[Line<'_>], text: &str) -> Vec<ratatui::style::Color> {
+        let mut rows = lines.iter().filter(|line| line.to_string().contains(text));
+        let row = rows.next().unwrap_or_else(|| panic!("no row with {text}"));
+        assert!(rows.next().is_none(), "more than one row with {text}");
+        row.spans.iter().map(|span| row.style.patch(span.style).fg.unwrap()).collect()
+    }
+
+    #[test]
+    fn calls_show_their_outcome_in_colour_live_and_restored() {
+        // The good call's output names every state a row can have.
+        let good = "0 failed, 3 finished, 1 started";
+        let mut cards = ToolCards::default();
+        for (id, name) in [("a", "Good"), ("b", "Bad"), ("c", "Busy")] {
+            cards.record("s", "tool_call", &json!({"id":id,"name":name,"input":"go"}));
+        }
+        cards.record("s", "tool_result", &json!({"id":"a","name":"Good","result_summary":good,"is_error":false,"duration_ms":5}));
+        cards.record("s", "tool_result", &json!({"id":"b","name":"Bad","result_summary":"exit 2","is_error":true}));
+        let live = ["Good started|a", "Bad started|b", "Busy started|c"].map(|row| {
+            let (row, id) = row.split_once('|').unwrap();
+            format!("Tool: {row}{TOOL_ID_PREFIX}\"{id}\"")
+        }).join("\n\n");
+        let live = format!("**Assistant:**\n\n{live}");
+        let use_of = |id: &str, name: &str| json!({"type":"tool_use","id":id,"name":name,"input":{"x":1}});
+        let records = [
+            json!({"type":"user","message":{"content":"go"}}),
+            json!({"type":"assistant","message":{"content":[use_of("a", "Good"), use_of("b", "Bad"), use_of("c", "Busy")]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"a","content":good},
+                {"type":"tool_result","tool_use_id":"b","is_error":true,"content":"exit 2"}]}}),
+        ];
+        let restored = crate::history::render(&crate::transport::TranscriptSnapshot {
+            bytes: records.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n").into_bytes(), ..Default::default() });
+        let open = HashSet::from([FoldKey::Section(0)]);
+        for (source, cards) in [(live.as_str(), cards.for_session("s")), (restored.as_str(), &[][..])] {
+            let (lines, _) = render_with_cards(source, 80, Some(&open), None, cards);
+            assert_eq!(colors(&lines, "Good · finished"), [theme::SUCCESS], "{}", shown(&lines));
+            assert_eq!(colors(&lines, "Bad · failed"), [theme::ERROR]);
+            assert_eq!(colors(&lines, "Busy · running"), [theme::SECONDARY]);
+            // Folded, the group still says that something failed.
+            let (lines, _) = render_with_cards(source, 80, None, None, cards);
+            assert_eq!(colors(&lines, "3 tool calls · Good · 1 failed · Enter"), [theme::SECONDARY, theme::ERROR, theme::SECONDARY]);
+            let (lines, _) = render_with_cards(source, 30, None, None, cards);
+            assert!(shown(&lines).contains("1 failed"), "a narrow pane keeps the failure: {}", shown(&lines));
+            assert!(lines.iter().all(|line| line.width() <= 30));
+        }
+    }
+
+    #[test]
+    fn a_group_is_coloured_whole_only_when_every_call_agrees() {
+        let group = |outcomes: &[bool], selected: Option<FoldKey>| {
+            let mut cards = ToolCards::default();
+            let mut source = "**Assistant:**".to_owned();
+            for (id, failed) in outcomes.iter().enumerate() {
+                cards.record("s", "tool_call", &json!({"id":id.to_string(),"name":"Bash"}));
+                cards.record("s", "tool_result", &json!({"id":id.to_string(),"name":"Bash","result_summary":"x","is_error":failed}));
+                source.push_str(&format!("\n\nTool: Bash started{TOOL_ID_PREFIX}\"{id}\""));
+            }
+            render_with_cards(&source, 80, None, selected, cards.for_session("s")).0
+        };
+        assert!(colors(&group(&[false, false], None), "2 tool calls").iter().all(|color| *color == theme::SUCCESS));
+        let failed = group(&[true], None);
+        assert!(shown(&failed).contains("1 tool call · Bash · 1 failed · Enter"));
+        assert!(colors(&failed, "1 tool call").iter().all(|color| *color == theme::ERROR));
+        // Selecting a group keeps its colour and marks it another way.
+        let chosen = group(&[true], Some(FoldKey::Section(0)));
+        assert!(colors(&chosen, "1 tool call").iter().all(|color| *color == theme::ERROR));
+        let row = chosen.iter().find(|line| line.to_string().contains("1 tool call")).unwrap();
+        assert!(row.spans.iter().all(|span| span.style.bg == Some(theme::HIGHLIGHT) && span.style.add_modifier.contains(Modifier::BOLD)));
     }
 
     #[test]

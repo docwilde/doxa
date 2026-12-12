@@ -6,9 +6,10 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use ratatui::style::Color;
 use serde_json::Value;
 
-use crate::markdown;
+use crate::{markdown, theme};
 
 const MAX_CARDS_PER_SESSION: usize = 64;
 const MAX_SESSIONS: usize = 64;
@@ -38,14 +39,32 @@ impl std::fmt::Debug for ToolCard {
     }
 }
 
+/// How a call ended. Every view of a call uses the same word and colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outcome { Running, Succeeded, Failed }
+
+impl Outcome {
+    pub fn label(self) -> &'static str {
+        match self { Self::Running => "running", Self::Succeeded => "finished", Self::Failed => "failed" }
+    }
+    pub fn color(self) -> Color {
+        match self { Self::Running => theme::SECONDARY, Self::Succeeded => theme::SUCCESS, Self::Failed => theme::ERROR }
+    }
+}
+
 impl ToolCard {
+    pub fn outcome(&self) -> Outcome {
+        match (&self.result, self.failed) {
+            (None, _) => Outcome::Running,
+            (Some(_), true) => Outcome::Failed,
+            (Some(_), false) => Outcome::Succeeded,
+        }
+    }
     pub fn status(&self) -> String {
-        match (&self.result, self.failed, self.duration_ms) {
-            (None, _, _) => "running".into(),
-            (Some(_), true, Some(ms)) => format!("failed · {ms} ms"),
-            (Some(_), true, None) => "failed".into(),
-            (Some(_), false, Some(ms)) => format!("finished · {ms} ms"),
-            (Some(_), false, None) => "finished".into(),
+        let label = self.outcome().label();
+        match (&self.result, self.duration_ms) {
+            (Some(_), Some(ms)) => format!("{label} · {ms} ms"),
+            _ => label.into(),
         }
     }
 }

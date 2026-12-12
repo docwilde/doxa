@@ -1836,6 +1836,8 @@ impl App {
         );
         let cards = self.active_tool_cards();
         let mut body = String::new();
+        // Source lines that show a call's outcome: line, colour, selected.
+        let mut colors: Vec<(usize, Color, bool)> = Vec::new();
         if cards.is_empty() {
             body.push_str("No tool activity in this session.");
         } else {
@@ -1844,6 +1846,7 @@ impl App {
                 .saturating_sub(7)
                 .min(cards.len().saturating_sub(8));
             for (index, card) in cards.iter().enumerate().skip(start).take(8) {
+                colors.push((body.lines().count(), card.outcome().color(), index == selected));
                 body.push_str(if index == selected { "▸ " } else { "  " });
                 body.push_str(&format!("{} · {}\n", card.name, card.status()));
             }
@@ -1855,6 +1858,7 @@ impl App {
                 body.push_str(parent);
             }
             body.push_str("\nStatus: ");
+            colors.push((body.lines().count() - 1, card.outcome().color(), false));
             body.push_str(&card.status());
             body.push_str("\n\nInput:\n");
             body.push_str(card.input.as_deref().unwrap_or("(unavailable)"));
@@ -1862,13 +1866,17 @@ impl App {
             body.push_str(card.result.as_deref().unwrap_or("(pending)"));
         }
         let width = usize::from(modal.width.saturating_sub(3)).max(1);
-        let body_lines = body.lines().flat_map(|line| crate::memory_menu::wrap_review(line, width))
-            .collect::<Vec<_>>();
+        let body_lines = body.lines().enumerate().flat_map(|(at, line)| {
+            let style = colors.iter().find(|(row, _, _)| *row == at).map_or_else(Style::default, |(_, color, selected)|
+                Style::default().fg(*color).add_modifier(if *selected { Modifier::BOLD } else { Modifier::empty() }));
+            crate::memory_menu::wrap_review(line, width).into_iter().map(move |row| Line::styled(row, style))
+        }).collect::<Vec<_>>();
+        let rows = body_lines.len();
         let visible = usize::from(modal.height.saturating_sub(2));
-        let start = usize::from(self.tool_scroll).min(body_lines.len().saturating_sub(visible));
+        let start = usize::from(self.tool_scroll).min(rows.saturating_sub(visible));
         frame.render_widget(Clear, modal);
         frame.render_widget(
-            Paragraph::new(body_lines.join("\n"))
+            Paragraph::new(body_lines)
                 .scroll((start.min(u16::MAX as usize) as u16, 0))
                 .block(
                     Block::default()
@@ -1879,7 +1887,7 @@ impl App {
                 ),
             modal,
         );
-        draw_menu_scrollbar(frame, modal, body_lines.len(), visible, start);
+        draw_menu_scrollbar(frame, modal, rows, visible, start);
     }
 
     pub(super) fn draw_request(&self, frame: &mut Frame, area: Rect, inline: bool) {
