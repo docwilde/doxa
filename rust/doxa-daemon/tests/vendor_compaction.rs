@@ -211,8 +211,10 @@ fn reviewed_managed_compaction_preserves_originals_and_review_refusal_keeps_sess
         send(&mut socket,json!({"type":"prompt","id":1,"text":"original user"}));assert_eq!(done(&mut reader)["is_error"],false);
         let transcripts=transcript_dir(root);let original=fs::read(transcripts.join("vendor-compaction.jsonl")).unwrap();
         let messages=fs::read(transcripts.join("vendor-compaction.messages.json")).unwrap();
-        // An update replaces the installed file while the session goes on.
-        let update=root.join("update");fs::write(&update,"#!/bin/sh\nexit 9\n").unwrap();fs::rename(&update,&installed).unwrap();
+        // An update replaces the installed file while the session goes on. Only
+        // Linux can still start the running program afterwards.
+        #[cfg(target_os="linux")]
+        {let update=root.join("update");fs::write(&update,"#!/bin/sh\nexit 9\n").unwrap();fs::rename(&update,&installed).unwrap();}
         send(&mut socket,json!({"type":"prompt","id":2,"text":"/compact"}));let compact=done(&mut reader);
         assert_eq!(compact["is_error"],!approved,"{compact}");assert_eq!(compact["compaction_semantics"],"doxa_managed_summary");
         assert_eq!(compact["usage_complete"],true);assert!(compact["cost_usd"].as_f64().is_some());
