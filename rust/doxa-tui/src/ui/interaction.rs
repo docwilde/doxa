@@ -20,6 +20,7 @@ use std::time::Instant;
 
 impl App {
     pub fn handle(&mut self, event: Event) -> bool {
+        self.commit_fold_scroll();
         let before = (
             self.active_group,
             self.groups[self.active_group]
@@ -37,6 +38,7 @@ impl App {
                 for request in &mut self.input_requests {
                     request.review_seen.set(0);
                     request.review_complete.set(false);
+                    request.review_rows.set((0, 0));
                     request.scroll = 0;
                 }
                 self.size = Rect::new(0, 0, w, h);
@@ -1534,7 +1536,10 @@ impl App {
 
     pub(super) fn tool_sections_for_active(&self) -> Option<(String, usize)> {
         let id = self.groups[self.active_group].active_id()?.to_owned();
-        let transcript = &self.sessions.iter().find(|s| s.id == id)?.transcript;
+        let transcript = match self.task_view(&id) {
+            Some(view) => &view.transcript,
+            None => &self.sessions.iter().find(|s| s.id == id)?.transcript,
+        };
         let (_, sections) = transcript_tools::render(transcript, 80, None, None);
         Some((id, sections.len()))
     }
@@ -1609,6 +1614,8 @@ impl App {
                 self.selected_tool_sections.remove(&oldest);
             }
         }
+        let opens = !self.expanded_tool_sections.get(&id).is_some_and(|keys| keys.contains(&selected));
+        self.note_fold_toggle(&id, &selected, opens);
         let expanded = self.expanded_tool_sections.entry(id).or_default();
         if !expanded.remove(&selected) {
             if expanded.len() >= 64 {
@@ -1822,8 +1829,11 @@ impl App {
         let kind = self.input_requests[index].kind.clone();
         let can_grant_for_session = self.input_requests[index].can_grant_for_session();
         if kind != "ask_user" {
-            let page = self.active_chooser_rect().map_or(1, |menu| menu.height.saturating_sub(2).max(1));
-            let choices = if can_grant_for_session { 3 } else { 2 };
+            let page = match self.input_requests[index].review_rows.get().1 {
+                0 => self.active_chooser_rect().map_or(1, |menu| i32::from(menu.height.saturating_sub(2).max(1))),
+                rows => rows.min(1024) as i32,
+            };
+            let choices = self.input_requests[index].choice_count();
             match key.code {
                 KeyCode::Up => {
                     let selected = self.input_requests[index].selected;
@@ -1836,13 +1846,11 @@ impl App {
                     return true;
                 }
                 KeyCode::PageUp => {
-                    self.input_requests[index].scroll =
-                        self.input_requests[index].scroll.saturating_sub(page);
+                    self.input_requests[index].scroll_request(-page);
                     return true;
                 }
                 KeyCode::PageDown => {
-                    self.input_requests[index].scroll =
-                        self.input_requests[index].scroll.saturating_add(page);
+                    self.input_requests[index].scroll_request(page);
                     return true;
                 }
                 _ => {}
@@ -1917,11 +1925,8 @@ impl App {
                         self.notice = "Enlarge the active pane to review and approve".into();
                         return true;
                     }
-                    if self.input_requests[index].require_full_review
-                        && (!self.input_requests[index].review_available
-                            || !self.input_requests[index].review_complete.get())
-                    {
-                        self.notice = "Read the complete request before approving".into();
+                    if let Err(reason) = self.input_requests[index].approve_or_read_on(Instant::now()) {
+                        self.notice = reason.into();
                         return true;
                     }
                     Some(if scope == "session" {
@@ -2574,11 +2579,11 @@ impl App {
             if !self.input_requests[index].sending && self.active_chooser_rect().is_some_and(|menu| menu.contains(ratatui::layout::Position::new(mouse.column, mouse.row))) {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => {
-                        self.input_requests[index].scroll = self.input_requests[index].scroll.saturating_sub(1);
+                        self.input_requests[index].scroll_request(-1);
                         return true;
                     }
                     MouseEventKind::ScrollDown => {
-                        self.input_requests[index].scroll = self.input_requests[index].scroll.saturating_add(1);
+                        self.input_requests[index].scroll_request(1);
                         return true;
                     }
                     _ => {}

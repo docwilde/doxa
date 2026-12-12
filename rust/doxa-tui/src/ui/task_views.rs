@@ -462,6 +462,12 @@ mod tests {
             {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Reading it now."},
                 {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}}],
             "next":2,"skipped":false,"more":false,"running":true}));
+        // The keyboard unfolds its tool calls as in a session's tab.
+        app.focus = Focus::Transcript;
+        screen(&app);
+        key(&mut app, KeyCode::Enter);
+        assert!(shows(&app, "Bash · running"), "{:#?}", screen(&app));
+        app.focus = Focus::Prompt;
         for text in ["Map the parser", "Reading it now.", "Bash", "Message to this subagent"] { assert!(shows(&app, text), "{text}\n{:#?}", screen(&app)); }
         type_text(&mut app, "Also check the lexer");
         key(&mut app, KeyCode::Enter);

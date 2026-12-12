@@ -20,7 +20,16 @@ pub(crate) const TOOL_ID_PREFIX: &str = "\u{001f}DOXA_TOOL_ID:";
 pub(crate) const RESTORED_TOOL_PREFIX: &str = "\u{001e}DOXA_RESTORED_TOOL:";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(super) enum FoldKey { Section(usize), Tool(String) }
+pub(super) enum FoldKey {
+    Section(usize),
+    Tool(String),
+    /// A long input or result inside an open call, by call ID and label.
+    Detail(String, &'static str),
+}
+
+/// An open call shows an input or result of up to this many rows at once. A
+/// longer one gets a fold of its own.
+const LONG_DETAIL_ROWS: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Section {
@@ -255,7 +264,7 @@ fn tool_identity(row: &str) -> (&str, Option<String>) {
     (display, serde_json::from_str::<String>(encoded).ok())
 }
 
-fn restored_detail(row: &str) -> Option<(&str, String)> {
+fn restored_detail(row: &str) -> Option<(&'static str, String)> {
     let (_, encoded) = row.split_once(RESTORED_TOOL_PREFIX)?;
     let detail: serde_json::Value = serde_json::from_str(encoded).ok()?;
     let label = match detail.get("kind")?.as_str()? {
@@ -283,6 +292,35 @@ fn plain_detail(lines: &mut Vec<Line<'static>>, label: &str, value: &str, width:
             used += cells;
         }
         lines.push(Line::styled(row, Style::default().fg(theme::SECONDARY)));
+    }
+}
+
+/// One input or result of an open call.
+struct CallDetail<'a> {
+    call: &'a str,
+    expanded: Option<&'a HashSet<FoldKey>>,
+    selected: Option<&'a FoldKey>,
+    glyphs: bool,
+}
+
+impl CallDetail<'_> {
+    /// Show the text, or only its size when it is long and nobody opened it.
+    fn push(&self, lines: &mut Vec<Line<'static>>, sections: &mut Vec<Section>, label: &'static str, value: &str, width: u16) {
+        let mut detail = Vec::new();
+        plain_detail(&mut detail, label, value, width);
+        let rows = detail.len() - 1;
+        if rows <= LONG_DETAIL_ROWS { lines.append(&mut detail); return; }
+        let key = FoldKey::Detail(self.call.to_owned(), label);
+        let open = self.expanded.is_some_and(|set| set.contains(&key));
+        let marker = if self.glyphs { if open { "▾" } else { "▸" } } else if open { "v" } else { ">" };
+        // The text's own lines, unless it is one long line wrapped to many.
+        let count = match value.lines().count() { 1 => format!("{} characters", value.chars().count()), count => format!("{count} lines") };
+        let style = if self.selected == Some(&key) {
+            Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD)
+        } else { Style::default().fg(theme::ACCENT) };
+        sections.push(Section { index: key, line: lines.len(), height: 1 });
+        lines.push(Line::styled(clip_header(&format!("  {marker} {label} · {count} · Enter"), width), style));
+        if open { lines.extend(detail.into_iter().skip(1)); }
     }
 }
 
@@ -468,13 +506,14 @@ fn render_turn(blocks: &mut Vec<Block<'_>>, lines: &mut Vec<Line<'static>>,
                             if glyphs { "🛠 " } else { "" }, display_tool_name(name));
                         lines.push(Line::styled(clip_header(&label, width), style));
                         if !call_open { continue; }
+                        let detail = CallDetail { call: &id, expanded, selected: selected.as_ref(), glyphs };
                         if let Some(card) = card {
-                            if let Some(input) = &card.input { plain_detail(lines, "Input", input, width); }
-                            if let Some(result) = &card.result { plain_detail(lines, "Result", result, width); }
+                            if let Some(input) = &card.input { detail.push(lines, sections, "Input", input, width); }
+                            if let Some(result) = &card.result { detail.push(lines, sections, "Result", result, width); }
                         } else {
                             for row in rows {
-                                if let Some((label, detail)) = restored_detail(row) {
-                                    plain_detail(lines, label, &detail, width);
+                                if let Some((label, text)) = restored_detail(row) {
+                                    detail.push(lines, sections, label, &text, width);
                                 } else {
                                     let (display, _) = tool_identity(row);
                                     append_markdown(lines, links, markdown::render_with_links(display, width));
@@ -1026,6 +1065,62 @@ mod tests {
         assert!(visible.contains("long result"));
         assert!(!visible.contains(TOOL_ID_PREFIX));
         assert!(!visible.contains("finished · short"));
+    }
+
+    #[test]
+    fn a_long_result_stays_folded_inside_its_open_call() {
+        let long = (1..=300).map(|line| format!("row {line}")).collect::<Vec<_>>().join("\n");
+        let mut cards = ToolCards::default();
+        for (id, result) in [("a", long.as_str()), ("b", "short answer")] {
+            cards.record("s", "tool_call", &json!({"id":id,"name":"Bash","input":{"command":format!("run {id}")}}));
+            cards.record("s", "tool_result", &json!({"id":id,"name":"Bash","result_summary":result}));
+        }
+        let live = format!("**Assistant:**\n\nTool: Bash started{TOOL_ID_PREFIX}\"a\"\n\nTool: Bash started{TOOL_ID_PREFIX}\"b\"");
+        let records = [
+            json!({"type":"user","message":{"content":"go"}}),
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"a","name":"Bash","input":{"command":"run a"}},
+                {"type":"tool_use","id":"b","name":"Bash","input":{"command":"run b"}}]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"a","content":long},
+                {"type":"tool_result","tool_use_id":"b","content":"short answer"}]}}),
+        ];
+        let restored = crate::history::render(&crate::transport::TranscriptSnapshot {
+            bytes: records.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n").into_bytes(), ..Default::default() });
+        let result = FoldKey::Detail("a".into(), "Result");
+        for (source, cards) in [(live.as_str(), cards.for_session("s")), (restored.as_str(), &[][..])] {
+            let mut open = HashSet::from([FoldKey::Section(0), FoldKey::Tool("a".into()), FoldKey::Tool("b".into())]);
+            let (lines, sections) = render_with_cards(source, 80, Some(&open), None, cards);
+            let text = shown(&lines);
+            assert!(text.contains("run a") && text.contains("short answer"), "{text}");
+            assert!(text.contains("Result · 300 lines · Enter") && !text.contains("row 1\n") && !text.contains("row 300"), "{text}");
+            let fold = sections.iter().find(|section| section.index == result).expect("a fold to select and click");
+            assert!(shown(&lines[fold.line..=fold.line]).contains("300 lines"), "the fold sits on its own row");
+            assert_eq!(sections.iter().filter(|section| matches!(section.index, FoldKey::Detail(..))).count(), 1);
+            open.insert(result.clone());
+            let text = shown(&render_with_cards(source, 80, Some(&open), None, cards).0);
+            assert!(text.contains("row 1\n") && text.contains("row 300"), "{text}");
+            // Folding the call hides everything in it.
+            open.remove(&FoldKey::Tool("a".into()));
+            assert!(!shown(&render_with_cards(source, 80, Some(&open), None, cards).0).contains("row 300"));
+        }
+    }
+
+    #[test]
+    fn only_details_past_the_limit_fold() {
+        let show = |value: &str, width| {
+            let mut cards = ToolCards::default();
+            cards.record("s", "tool_call", &json!({"id":"a","name":"Write","input":value}));
+            let open = HashSet::from([FoldKey::Section(0), FoldKey::Tool("a".into())]);
+            let source = format!("**Assistant:**\n\nTool: Write started{TOOL_ID_PREFIX}\"a\"");
+            shown(&render_with_cards(&source, width, Some(&open), None, cards.for_session("s")).0)
+        };
+        let rows = |count: usize| vec!["x"; count].join("\n");
+        assert!(!show(&rows(LONG_DETAIL_ROWS), 80).contains("lines"));
+        assert!(show(&rows(LONG_DETAIL_ROWS + 1), 80).contains("Input · 21 lines · Enter"), "a long input folds too");
+        // What counts is the space it takes, so one very long line folds as well.
+        assert!(show(&"y".repeat(5000), 80).contains("Input · 5000 characters · Enter"));
+        assert!(!show(&"y".repeat(200), 80).contains("characters"));
     }
 
     #[test]

@@ -424,6 +424,7 @@ impl AntigravityHost {
         {
             return permission_cancelled(acp, rpc_id);
         }
+        let shown = serde_json::to_string_pretty(&without_repeats(tool))?;
         let name = tool["title"]
             .as_str()
             .filter(|s| s.len() <= 256 && !s.chars().any(char::is_control))
@@ -439,7 +440,7 @@ impl AntigravityHost {
         drop(slot);
         emit(
             json!({"type": "needs_input", "data": {"id": id, "kind": "permission", "tool_name": name,
-            "input_summary": full, "require_full_review": true}}),
+            "input_summary": shown, "require_full_review": true}}),
         );
         Ok(())
     }
@@ -725,6 +726,21 @@ fn scrub(lore: &mut LoreClient, text: &str) -> io::Result<String> {
         .map_err(|_| io::Error::other("LORE scrub failed for Antigravity"))
 }
 
+/// The operation under review without what says nothing about it: `agy` sends
+/// the arguments twice, the command again as a title, and its own bookkeeping.
+/// Anything else stays, so nothing about the operation goes unseen.
+fn without_repeats(tool: &Value) -> Value {
+    let mut shown = tool.clone();
+    let Some(fields) = shown.as_object_mut() else { return shown; };
+    for bookkeeping in ["sessionUpdate", "toolCallId", "status"] { fields.remove(bookkeeping); }
+    if !tool["rawInput"].is_null() {
+        if tool["args"] == tool["rawInput"] { fields.remove("args"); }
+        let repeats_title = |value: &Value| value.is_string() && *value == tool["title"];
+        if tool["rawInput"].as_object().is_some_and(|input| input.values().any(repeats_title)) { fields.remove("title"); }
+    }
+    shown
+}
+
 fn permission_cancelled(acp: &mut Acp, id: &Value) -> io::Result<()> {
     acp.send(json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}))
 }
@@ -758,4 +774,28 @@ fn append_text(answer: &mut String, delta: &str, emit: &mut dyn FnMut(Value)) ->
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The request `agy` 1.5.20 sent for one shell command.
+    #[test]
+    fn a_review_shows_the_operation_once_and_hides_nothing_else() {
+        let arguments = json!({"CommandLine": "lscpu | head -n 5", "WaitMsBeforeAsync": 5000, "toolSummary": "Check CPU"});
+        let mut tool = json!({"args": arguments, "kind": "execute", "name": "run_command", "rawInput": arguments,
+            "sessionUpdate": "tool_call", "status": "pending", "title": "lscpu | head -n 5", "toolCallId": "call_42"});
+        assert_eq!(without_repeats(&tool), json!({"kind": "execute", "name": "run_command", "rawInput": arguments}));
+        assert!(serde_json::to_string_pretty(&without_repeats(&tool)).unwrap().lines().count() < 12);
+        // A difference or an unknown field is part of what is approved.
+        tool["args"]["CommandLine"] = json!("rm -rf build");
+        tool["title"] = json!("List the CPU");
+        tool["elevated"] = json!(true);
+        let shown = without_repeats(&tool);
+        assert_eq!((&shown["args"]["CommandLine"], &shown["title"], &shown["elevated"]),
+            (&json!("rm -rf build"), &json!("List the CPU"), &json!(true)));
+        let content_only = json!({"toolCallId": "x", "title": "Edit", "content": [{"type": "diff", "path": "a.rs"}]});
+        assert_eq!(without_repeats(&content_only), json!({"title": "Edit", "content": [{"type": "diff", "path": "a.rs"}]}));
+    }
 }

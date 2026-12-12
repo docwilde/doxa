@@ -25,7 +25,7 @@ impl App {
     // is unchanged. Provider call IDs remain stable across display-tail eviction.
     fn forget_positional_folds(&mut self, id: &str) {
         use super::transcript_tools::FoldKey;
-        let stable = |key: &FoldKey| matches!(key, FoldKey::Tool(call) if !call.starts_with("legacy:Section("));
+        let stable = |key: &FoldKey| matches!(key, FoldKey::Tool(call) | FoldKey::Detail(call, _) if !call.starts_with("legacy:Section("));
         if let Some(keys) = self.expanded_tool_sections.get_mut(id) {
             keys.retain(stable);
         }

@@ -1883,6 +1883,97 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn a_long_request_reads_on_with_the_approve_key_and_says_so() {
+        let long = (1..=40).map(|row| format!("argument {row:02}")).collect::<Vec<_>>().join("\n");
+        let open = |input: &str| {
+            let mut app = App::default();
+            app.rail_visible = false;
+            app.handle(Event::Resize(100, 34));
+            app.apply_daemon_frame(&json!({"type":"hello","session_id":"agy","engine":"antigravity"}));
+            app.apply_daemon_frame(&json!({"type":"event","session_id":"agy","event":{"type":"needs_input","data":{
+                "id":"r","kind":"permission","tool_name":"lscpu","input_summary":input,"require_full_review":true}}}));
+            app
+        };
+        let press = |app: &mut App, code| { painted_at(app, 100, 34); app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))); };
+        let wait = |app: &mut App| app.input_requests[0].read_on = Some(Instant::now() - Duration::from_secs(1));
+        let click = |app: &mut App, text: &str| {
+            let screen = painted_at(app, 100, 34);
+            let (row, line) = screen.lines().enumerate().find(|(_, line)| line.contains(text)).unwrap_or_else(|| panic!("{text}\n{screen}"));
+            let column = line[..line.find(text).unwrap()].chars().count() as u16;
+            app.handle(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column, row: row as u16, modifiers: KeyModifiers::NONE }));
+        };
+        // A short request is approved at once, by key or click.
+        let mut app = open("lscpu");
+        assert!(painted_at(&app, 100, 34).contains("▸ Approve · A"));
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.pending_answers[0].2, json!({"decision":"allow"}));
+        let mut app = open("lscpu");
+        click(&mut app, "Approve · A");
+        assert_eq!(app.pending_answers[0].2, json!({"decision":"allow"}));
+        // A long one never claims that it can be approved yet.
+        for mouse in [false, true] {
+            let mut app = open(&long);
+            let mut presses = 0;
+            loop {
+                let screen = painted_at(&app, 100, 34);
+                assert!(screen.contains("Deny · D / Esc"), "the choices never scroll away\n{screen}");
+                if screen.contains("Approve · A") { assert!(screen.contains("argument 40")); break; }
+                assert!(screen.contains("Read on · A · ") && screen.contains(" more row"), "{screen}");
+                wait(&mut app);
+                if mouse { click(&mut app, "Read on · A"); } else { press(&mut app, KeyCode::Char('a')); }
+                assert!(app.pending_answers.is_empty());
+                presses += 1;
+                assert!(presses < 9);
+            }
+            assert!(presses >= 2);
+            // A key held down, or a double-click, arrives here without a pause.
+            for _ in 0..20 { press(&mut app, KeyCode::Char('a')); }
+            assert!(app.pending_answers.is_empty() && app.notice.contains("press A again"), "{}", app.notice);
+            wait(&mut app);
+            if mouse { click(&mut app, "Approve · A"); } else { press(&mut app, KeyCode::Enter); }
+            assert_eq!(app.pending_answers, vec![("agy".into(), "r".into(), json!({"decision":"allow"}))]);
+        }
+        // Reading by page or wheel still works, and the end is the end.
+        let mut app = open(&long);
+        for _ in 0..30 { press(&mut app, KeyCode::PageDown); }
+        assert!(painted_at(&app, 100, 34).contains("Approve · A"));
+        press(&mut app, KeyCode::PageUp);
+        assert!(!painted_at(&app, 100, 34).contains("argument 40"), "one page back, not thirty");
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.pending_answers.len(), 1, "read once is read");
+        // The scrollbar covers no character of the request.
+        let digits = "0123456789".repeat(300);
+        let mut app = open(&digits);
+        let mut read = String::new();
+        loop {
+            let screen = painted_at(&app, 100, 34);
+            for line in screen.lines() {
+                let row: String = line.chars().filter(char::is_ascii_digit).collect();
+                if row.len() > 60 || !read.is_empty() && line.starts_with("│0") && row.len() > 5 { read.push_str(&row); }
+            }
+            if screen.contains("Approve · A") { break; }
+            let (_, page) = app.input_requests[0].review_rows.get();
+            let before = app.input_requests[0].scroll;
+            wait(&mut app);
+            press(&mut app, KeyCode::Char('a'));
+            // The last page overlaps the one before it. Drop the repeated rows.
+            let again = page - usize::from(app.input_requests[0].scroll - before);
+            read.truncate(read.len() - again * 97);
+        }
+        assert_eq!(read, digits);
+        // Denying needs no reading.
+        let mut app = open(&long);
+        click(&mut app, "Deny · D");
+        assert_eq!(app.pending_answers[0].2, json!({"decision":"deny"}));
+        // A new size wraps the text anew, so it has to be read anew.
+        let mut app = open(&long);
+        for _ in 0..30 { press(&mut app, KeyCode::PageDown); }
+        app.handle(Event::Resize(99, 34));
+        painted_at(&app, 99, 34);
+        assert!(!app.input_requests[0].review_complete.get());
+    }
+
+    #[test]
     fn approval_grant_is_per_tool_and_session_and_only_after_acknowledgement() {
         let mut app = App::default(); app.rail_visible = false;
         app.handle(Event::Resize(100, 30));
