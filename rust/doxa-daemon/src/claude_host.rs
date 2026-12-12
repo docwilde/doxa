@@ -1399,6 +1399,8 @@ fn save_all(durable: &mut DurableTurn, shared: &Shared) {
 #[derive(Default)]
 struct CostMeter {
     total: f64,
+    /// All turns since DOXA opened the session.
+    session: f64,
     /// Turns Claude started itself since the last prompted turn.
     background: f64,
 }
@@ -1407,6 +1409,7 @@ impl CostMeter {
         let total = total.as_f64().filter(|total| total.is_finite() && *total >= 0.0)?;
         let cost = if total < self.total { total } else { total - self.total };
         self.total = total;
+        self.session += cost;
         Some(cost)
     }
 }
@@ -2201,6 +2204,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                 data["usage_complete"] = json!(usage["input_tokens"].as_u64().is_some() && usage["output_tokens"].as_u64().is_some()
                     && usage["cache_read_input_tokens"].as_u64().is_some() && usage["cache_creation_input_tokens"].as_u64().is_some());
                 data["usage_scope"] = json!("turn");
+                if cost.is_some() { data["session_cost_usd"] = json!(costs.session); }
                 if prompted_turn {
                     // A spend limit sees only the turns it admitted itself.
                     data["background_cost_usd"] = json!(std::mem::take(&mut costs.background));
@@ -2935,6 +2939,7 @@ for line in sys.stdin:
         let done = events.iter().filter(|event| event["type"] == "turn_done").collect::<Vec<_>>();
         assert_eq!(done.len(), 4, "four turns of $0.25 fit into $1: {events:?}");
         assert!(done.iter().all(|event| event["data"]["cost_usd"] == 0.25), "{done:?}");
+        assert_eq!(done[3]["data"]["session_cost_usd"], 1.0);
         assert_eq!(events.last().unwrap()["type"], "turn_refused");
         assert_eq!(events.last().unwrap()["data"]["spent_usd"], 1.0);
         assert!(host.shutdown());

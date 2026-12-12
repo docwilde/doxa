@@ -31,6 +31,8 @@ the stable 2.0 release has not been cut.
 **Not covered**
 
 - A session whose daemon was killed during a turn still cannot be reopened.
+- Under **`session_budget_usd`**, a session refuses new turns after one that ended without a cost, as when the CLI crashed.
+- Where a task's tab skips output, the end of a quoted secret with spaces can still appear.
 
 ## 2.0.0-beta.100 — 2026-12-12
 

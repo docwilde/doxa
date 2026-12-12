@@ -80,6 +80,26 @@ impl StreamScrubber {
         }
         self.settle(true, &mut scrub)
     }
+    /// Scrub a complete text exactly as a stream of it would be shown. This also
+    /// hides a secret behind a quote that never closes, which the canonical
+    /// scrubber alone leaves in place.
+    pub fn complete(
+        mut text: &str,
+        mut scrub: impl FnMut(&str) -> io::Result<String>,
+    ) -> io::Result<String> {
+        let mut stream = Self::default();
+        let mut output = String::new();
+        while !text.is_empty() {
+            let mut end = text.len().min(MAX_PUSH);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            output.push_str(&stream.push(&text[..end], &mut scrub)?);
+            text = &text[end..];
+        }
+        output.push_str(&stream.finish(&mut scrub)?);
+        Ok(output)
+    }
     /// Add one character, and move `pending` to `units` once it is complete.
     fn take(&mut self, c: char, units: &mut Vec<String>) {
         let span = self.quote.is_some() || self.pem;
@@ -337,6 +357,17 @@ mod tests {
             incremental.push_str(&stream.finish(scrub).unwrap());
             assert!(incremental.contains("[REDACTED:"));
         }
+    }
+    #[test]
+    fn a_complete_text_is_scrubbed_like_its_stream() {
+        let open = "Use password=\"long secret phrase and more";
+        assert!(scrub(open).unwrap().contains("long secret"), "LORE alone needs the closing quote");
+        assert_eq!(StreamScrubber::complete(open, scrub).unwrap(), "Use password=\"[REDACTED:value]\"");
+        let long = format!("{}é{open}", "plain words ".repeat(6000));
+        let clean = StreamScrubber::complete(&long, scrub).unwrap();
+        assert!(clean.starts_with(&long[..72_000]) && !clean.contains("long secret"));
+        assert_eq!(StreamScrubber::complete("", scrub).unwrap(), "");
+        assert!(StreamScrubber::complete("text", |_| Err(io::Error::other("down"))).is_err());
     }
     #[test]
     fn prose_is_fluent_and_storage_is_bounded() {

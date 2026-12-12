@@ -1102,7 +1102,11 @@ impl VendorHost {
                 // Tool messages are intentionally turn-local: the replay format
                 // stores only paired user and final assistant messages.
                 let final_text = history.last().and_then(|message| message["content"].as_str());
-                let text = final_text.ok_or(()).and_then(|text| self.scrub(text));
+                // Save what was shown. The whole text alone would keep a secret
+                // behind a quote that never closes.
+                let text = final_text.ok_or(()).and_then(|text| StreamScrubber::complete(text, |value|
+                    self.scrub(value).map_err(|_| std::io::Error::other("LORE scrub failed"))).map_err(|_| ()))
+                    .and_then(|text| self.scrub(&text));
                 let reasoning = self.scrub(&outcome.reasoning);
                 let replay_reasoning = self.scrub(history.last()
                     .and_then(|message| message["reasoning_content"].as_str()).unwrap_or(""));
