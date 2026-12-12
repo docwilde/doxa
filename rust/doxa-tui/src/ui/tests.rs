@@ -4783,6 +4783,36 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn tool_activity_window_colours_each_call_by_outcome() {
+        let mut app = App::default();
+        app.apply_update(DaemonUpdate::Upsert(Session {
+            id: "s".into(), title: "S".into(), collection: String::new(),
+            transcript: String::new(), status: "Ready".into(),
+        }));
+        for (id, name) in [("a", "Good"), ("b", "Bad"), ("c", "Busy")] {
+            app.tool_cards.record("s", "tool_call", &serde_json::json!({"id":id,"name":name,"input":"go"}));
+        }
+        app.tool_cards.record("s", "tool_result", &serde_json::json!({"id":"a","result_summary":"ok"}));
+        app.tool_cards.record("s", "tool_result", &serde_json::json!({"id":"b","result_summary":"no","is_error":true}));
+        app.tool_modal = true;
+        app.tool_selected = 1;
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|frame| app.draw_tool_cards(frame, frame.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let color = |text: &str| {
+            let cells = text.chars().count() as u16;
+            (0..30).flat_map(|y| (0..=80 - cells).map(move |x| (x, y)))
+                .find(|(x, y)| (0..cells).map(|at| buffer[(x + at, *y)].symbol()).collect::<String>() == text)
+                .map(|(x, y)| buffer[(x, y)].fg).unwrap_or_else(|| panic!("{text} is not on screen"))
+        };
+        assert_eq!(color("Good · finished"), theme::SUCCESS);
+        assert_eq!(color("Bad · failed"), theme::ERROR);
+        assert_eq!(color("Busy · running"), theme::SECONDARY);
+        assert_eq!(color("Status: failed"), theme::ERROR);
+        assert_eq!(color("Input:"), theme::SECONDARY);
+    }
+
+    #[test]
     fn new_tab_and_tool_shortcuts_can_be_reassigned_without_rebuild() {
         let mut app = App::default();
         app.handle(Event::Resize(100, 28));

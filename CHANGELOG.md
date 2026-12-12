@@ -5,6 +5,22 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.100 — 2026-12-12
+
+**Tool calls**
+
+- Show a successful tool call in green and a failed one in red, in the transcript and in the **Tool activity** window (**Alt+T**). A running call keeps its colour.
+- Colour a folded group green or red when all its calls agree. Any other group keeps its colour and shows a red count, such as **`1 failed`**.
+- Keep a selected call's colour and mark it with a background. The accent used for selection before is close to the red.
+
+**Fix**
+
+- Read a call's state from the right word of its row. A successful call in a restored session showed as failed when its output contained "failed".
+
+**Not covered**
+
+- Local shell commands (**`!command`**) keep their colour. The gallery still shows beta.85.
+
 ## 2.0.0-beta.99 — 2026-12-12
 
 **Claude errors**
