@@ -78,7 +78,7 @@ fn command_target(command:&crate::bridge::WorkerCommand)->Option<&str>{
         Launch(..)=>None,
         Attach(id,..)|AttachRuntime(id,..)|Prompt(id,..)|PromptAttachments(id,..)|Answer(id,..)|Peers(id)|Message(id,..)|Models(id)
         |SetModel(id,..)|SetEffort(id,..)|SetPermissionMode(id,..)|SetIsolation(id,..)|Branch(id,..)
-        |QueueList(id)|ContextDetail(id)|RemoteHistory(id,..)|QueueCancel(id,..)|StopTask(id,..)|Status(id)|RefreshBilling(id)|Stop(id)
+        |QueueList(id)|ContextDetail(id)|RemoteHistory(id,..)|QueueCancel(id,..)|StopTask(id,..)|TaskOutput(id,..)|Status(id)|RefreshBilling(id)|Stop(id)
         |FinalizeForClear(id)=>Some(id),
     }
 }
@@ -686,6 +686,7 @@ fn run_loop_with_remote(
         changed |= app.tick_spinner(Instant::now());
         changed |= app.tick_clock(Instant::now());
         changed |= app.tick_tasks(Instant::now());
+        changed |= app.poll_task_views(Instant::now());
         changed |= app.tick_chip_hover(Instant::now());
         changed |= app.tick_belief_preview(Instant::now());
         changed |= app.peer_map.tick(Instant::now());
@@ -774,6 +775,7 @@ fn run_loop_with_remote(
                 app.session_activity.clear();
                 app.background_tasks.clear();
                 app.task_picker = None;
+                app.retry_task_views();
                 changed = true;
             }
         }

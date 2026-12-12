@@ -3,6 +3,7 @@ mod actions;
 mod auth_visibility;
 mod attachments;
 mod background_tasks;
+pub(crate) mod task_views;
 mod bars;
 mod commands;
 mod choice_dropdown;
@@ -604,6 +605,9 @@ struct ChipInfo {
 fn chip_hint(kind: &str) -> &'static str {
     match kind {
         "tasks" => "Subagents and background commands running in this session · click to inspect or stop",
+        "task_stop" => "End this background task · select twice",
+        "task_session" => "Go to the session that started this task",
+        "task_facts" => "Kind, state, running time and tokens of this task",
         "attachments" => "Attach images and UTF-8 files · Alt+A",
         "remote" => "Session is controlled through a private DOXA hub",
         "remote_engine" => "Engine reported by the remote session host",
@@ -902,6 +906,10 @@ pub struct PaneGroup {
 impl PaneGroup {
     fn active_id(&self) -> Option<&str> {
         self.tabs.get(self.active).map(String::as_str)
+    }
+    /// The tabs that are sessions. The others show a session's background tasks.
+    fn session_tabs(&self) -> impl Iterator<Item = &String> {
+        self.tabs.iter().filter(|id| !task_views::is_task_tab(id))
     }
 }
 
@@ -1692,6 +1700,7 @@ pub struct App {
     session_activity: HashMap<String, (bool, usize)>,
     background_tasks: HashMap<String, background_tasks::TaskList>,
     task_picker: Option<background_tasks::TaskPicker>,
+    task_views: HashMap<String, task_views::TaskView>,
     tasks_drawn_at: Instant,
     peer_message_ids: HashMap<String, transcript_messages::MessageIdIndex>,
     unread_sessions: HashSet<String>,
@@ -2014,6 +2023,7 @@ impl Default for App {
             session_activity: HashMap::new(),
             background_tasks: HashMap::new(),
             task_picker: None,
+            task_views: HashMap::new(),
             tasks_drawn_at: Instant::now(),
             peer_message_ids: HashMap::new(),
             unread_sessions: HashSet::new(),

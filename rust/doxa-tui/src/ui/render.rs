@@ -2344,7 +2344,9 @@ impl App {
                 ),
             );
         }
-        let content = session.map(|s| s.transcript.as_str()).unwrap_or("");
+        let view = group.active_id().and_then(|id| self.task_view(id));
+        let content = view.map(|view| view.transcript.as_str())
+            .unwrap_or_else(|| session.map(|s| s.transcript.as_str()).unwrap_or(""));
         let id = group.active_id().unwrap_or("");
         let cards_revision = self.tool_cards_revision.get(id).copied().unwrap_or(0);
         let activity_line = if self.activity_label(id) == Some("Processing") {
@@ -2357,6 +2359,8 @@ impl App {
                 " Queued",
                 Style::default().fg(theme::SECONDARY),
             ))
+        } else if let Some(note) = view.and_then(Self::task_note) {
+            Some(Line::styled(format!(" {note}"), Style::default().fg(theme::SECONDARY)))
         } else {
             None
         };
@@ -2762,6 +2766,8 @@ impl App {
                                 if self.lore_picker.as_ref().is_some_and(|picker| picker.proposal_mode) { " Filter pending ● " }
                                 else if self.lore_picker.as_ref().is_some_and(|picker| picker.filter_focused) { " Filter beliefs ● " }
                                 else { " Filter beliefs (click or /) " }
+                            } else if let Some(view) = view {
+                                Self::task_prompt_title(view, prompt_focused)
                             } else if prompt_focused {
                                 " Prompt ● · Alt+A files "
                             } else {
@@ -2779,7 +2785,7 @@ impl App {
                 ),
             inner[4],
         );
-        let status = session.map(|s| s.status.as_str()).unwrap_or("No session");
+        let status = view.map(Self::task_status).unwrap_or_else(|| session.map(|s| s.status.as_str()).unwrap_or("No session"));
         let auth = if active { self.host_auth_hint(session.map(|session|session.id.as_str())) } else { None };
         let status_line = if let Some(auth) = &auth {
             if self.notice.is_empty() { format!(" {auth} · {status}") }

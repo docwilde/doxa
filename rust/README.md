@@ -119,9 +119,21 @@ number, and the rail lists each one below its session with its running time: `â—
 marks a subagent and `$` a command. A subagent's own subagents are indented below
 it. The rail shows up to five tasks per session; `+N more` stands for the rest.
 
-Open the list with `/tasks`, the chip or a rail row. It shows each task's kind,
-state, running time, tokens and current activity, and keeps the last ten finished
-tasks. Press **X** twice to stop the selected task.
+Open the list with `/tasks` or the chip. It shows each task's kind, state, running
+time, tokens and current activity, and keeps the last ten finished tasks. Press
+**X** twice to stop the selected task.
+
+Press **Enter** in the list, or click a task there or in the rail, to open it in a
+tab beside its session:
+
+- A command's tab follows its output. It takes no input.
+- A subagent's tab shows its instructions, text and tool calls. Type there to send
+  it a message. DOXA has the session pass the text on with Claude's `SendMessage`
+  tool, so this takes a short turn and waits until the current turn ends.
+
+The **Stop** chip, pressed twice, ends the task. Closing the tab does not. A task
+tab moves and closes with its session and is not restored after a restart. Only
+the last part of a long output is kept, and the tab says so.
 
 When background work finishes, Claude may continue without a new prompt. DOXA
 runs that follow-up as a normal turn, names the finished task in the transcript,

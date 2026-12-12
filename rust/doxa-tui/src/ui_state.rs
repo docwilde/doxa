@@ -35,10 +35,14 @@ pub struct LayoutSignature {
     collections: Vec<Collection>,
     context_reports: Vec<(String, bool, bool, Option<Value>)>,
 }
+/// Remote sessions and background tasks are not this machine's to reopen.
+fn saved_tab(id: &str) -> bool {
+    !crate::remote_client::valid_target(id) && !crate::ui::task_views::is_task_tab(id)
+}
 impl LayoutSignature {
     pub fn capture(app: &App) -> Self {
         let mut context_ids: HashSet<String> = app.groups.iter().flat_map(|group| group.tabs.iter())
-            .filter(|id| !crate::remote_client::valid_target(id)).cloned().collect();
+            .filter(|id| saved_tab(id)).cloned().collect();
         context_ids.extend(app.detached_this_run.iter()
             .filter(|id| !crate::remote_client::valid_target(id)).cloned());
         let mut context_reports: Vec<_> = context_ids.into_iter().filter_map(|id| {
@@ -48,8 +52,9 @@ impl LayoutSignature {
         Self {
             groups: app.groups.iter().map(|g| {
                 let selected=g.tabs.get(g.active);
-                let tabs=g.tabs.iter().filter(|id|!crate::remote_client::valid_target(id)).cloned().collect::<Vec<_>>();
-                let active=selected.and_then(|id|tabs.iter().position(|tab|tab==id)).unwrap_or(0);
+                let tabs=g.tabs.iter().filter(|id|saved_tab(id)).cloned().collect::<Vec<_>>();
+                // A task's tab stands for the session beside it.
+                let active=selected.map(|id|app.saved_tab_for(id)).and_then(|id|tabs.iter().position(|tab|tab==id)).unwrap_or(0);
                 (tabs,active)
             }).collect(),
             pane_tree: app.pane_tree.clone(),
@@ -67,9 +72,9 @@ impl LayoutSignature {
                 names.sort();
                 names
             },
-            active_group: if app.groups.get(app.active_group).is_some_and(|g|g.tabs.iter().any(|id|!crate::remote_client::valid_target(id))){
+            active_group: if app.groups.get(app.active_group).is_some_and(|g|g.tabs.iter().any(|id|saved_tab(id))){
                 app.active_group
-            }else{app.groups.iter().position(|g|g.tabs.iter().any(|id|!crate::remote_client::valid_target(id))).unwrap_or(0)},
+            }else{app.groups.iter().position(|g|g.tabs.iter().any(|id|saved_tab(id))).unwrap_or(0)},
             split: app.split,
             split_percent: app.split_percent,
             rail_visible: app.rail_visible,

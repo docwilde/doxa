@@ -379,6 +379,7 @@ impl App {
                 picker.selected = picker.selected.min(picker.rows.len().saturating_sub(1));
                 true
             }
+            "task_output_reply" => self.task_output_reply(&frame),
             "stop_task_reply" => self.stop_task_reply(&frame),
             "queue_cancel_reply" => {
                 let Some(id) = frame["session_id"].as_str() else {

@@ -32,7 +32,7 @@ impl App {
     }
     pub(super) fn open_attachments(&mut self){
         let owner=self.prompt_owner();
-        if owner.1.is_empty()||self.active_remote()||self.offline_ids.contains(&owner.1)||self.active_request_index().is_some(){self.notice="Attachments require an attached local session prompt".into();return;}
+        if owner.1.is_empty()||self.active_task_tab().is_some()||self.active_remote()||self.offline_ids.contains(&owner.1)||self.active_request_index().is_some(){self.notice="Attachments require an attached local session prompt".into();return;}
         self.attachment_picker=Some(Picker{owner,path:String::new(),selected:0,list:false});self.focus=Focus::Prompt;
         self.notice="Enter a local image or UTF-8 file path · Tab manages attached files".into();
     }

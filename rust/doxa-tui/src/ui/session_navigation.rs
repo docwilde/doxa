@@ -1182,7 +1182,14 @@ impl App {
             self.notice = "Wait for session launch/attach/clear before closing a pane".into();
             return;
         }
+        if self.close_task_tab() { return; }
         self.cancel_native_package_run();
+        // Its task tabs close with a session.
+        if let Some(id) = self.groups[self.active_group].active_id().map(str::to_owned) {
+            for tab in self.lift_task_tabs(self.active_group, &id) { self.task_views.remove(&tab); }
+            let group = &mut self.groups[self.active_group];
+            group.active = group.tabs.iter().position(|tab| *tab == id).unwrap_or(0);
+        }
         let group = &mut self.groups[self.active_group];
         if group.active >= group.tabs.len() {
             self.notice = "No active tab to detach".into();
@@ -1278,7 +1285,11 @@ impl App {
             self.notice = "Archived transcript cannot be moved".into();
             return false;
         }
-        if self.groups[source].tabs.len() < 2 {
+        if self.task_view(&id).is_some() {
+            self.notice = "A task tab stays beside its session · move the session instead".into();
+            return false;
+        }
+        if self.groups[source].tabs.iter().filter(|tab| self.tab_session(tab) != id).count() == 0 {
             self.notice = "Cannot move the last tab out of a pane".into();
             return false;
         }
@@ -1286,12 +1297,14 @@ impl App {
             self.notice = "Session is already open in that pane".into();
             return false;
         }
-        let current = self.groups[source].active;
+        let task_tabs = self.lift_task_tabs(source, &id);
+        let current = self.groups[source].tabs.iter().position(|tab| *tab == id).unwrap_or(0);
         self.groups[source].tabs.remove(current);
         self.groups[source].active = current.min(self.groups[source].tabs.len() - 1);
         self.groups[source].scroll = 0;
         self.groups[target].tabs.push(id);
         self.groups[target].active = self.groups[target].tabs.len() - 1;
+        self.groups[target].tabs.extend(task_tabs);
         self.groups[target].scroll = 0;
         self.active_group = target;
         self.moved_active_tab = true;

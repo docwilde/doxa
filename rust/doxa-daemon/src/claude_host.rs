@@ -1,7 +1,7 @@
 //! Native Claude Code host: one CLI owner, immediate stream events, exact control replies.
 use doxa_claude::{Cli, CliOptions, Error};
 use doxa_lore::{stream::StreamScrubber, LoreClient};
-use crate::background_tasks::{valid_id, Change, TaskBook};
+use crate::background_tasks::{command_output, valid_id, Change, TaskBook};
 use doxa_runtime::{Host, PeerToolHandler, PeerTurnOrigin, ProviderEvent, ProviderEventHandler};
 use doxa_transcript::TranscriptStore;
 use serde_json::{json, Value};
@@ -86,6 +86,11 @@ impl Shared {
                 self.fail("LORE scrub failed; Claude data withheld");
                 "LORE scrub failed; Claude data withheld".into()
             })
+    }
+    /// For showing a background task. Text that cannot be scrubbed is withheld,
+    /// but the session goes on: nothing was stored or sent.
+    fn scrub_for_view(&self, text: &str) -> Option<String> {
+        self.lore.lock().ok()?.scrub(text).ok()
     }
     fn clean(&self, value: &Value) -> Result<Value, String> {
         let mut value = value.clone();
@@ -777,6 +782,11 @@ impl Host for ClaudeHost {
                     .is_some_and(|tasks| tasks.iter().any(|task| task["id"] == id && task["status"] == "running"));
                 if !running { return Err("This task is no longer running".into()); }
                 self.rpc(method, json!({"task_id":id}))
+            }
+            "task_output" => {
+                let id = params["task_id"].as_str().filter(|id| valid_id(id)).ok_or("Invalid background task")?;
+                let after = if params["after"].is_null() { 0 } else { params["after"].as_u64().ok_or("Invalid output position")? };
+                self.rpc(method, json!({"task_id":id,"after":after}))
             }
             "list_models" | "context_detail" | "answer_needs_input" => {
                 self.rpc(method, params.clone())
@@ -1495,7 +1505,19 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                         let _ = reply.send(Ok(json!({"applied":applied})));
                         continue;
                     }
+                    if method == "task_output" {
+                        let id = params["task_id"].as_str().unwrap_or("");
+                        let answer = match tasks.state(id) {
+                            None => Some(Err("Claude no longer keeps this task".into())),
+                            Some(_) => tasks.agent_output(id, params["after"].as_u64().unwrap_or(0)).map(Ok),
+                        };
+                        if let Some(answer) = answer {
+                            let _ = reply.send(answer);
+                            continue;
+                        }
+                    }
                     let request = match method.as_str() {
+                        "task_output" => json!({"subtype":"get_task_output","task_id":params["task_id"]}),
                         "set_model" => json!({"subtype":"set_model","model":params["model"]}),
                         "set_effort" => {
                             json!({"subtype":"apply_flag_settings","settings":{"effortLevel":params["effort"]}})
@@ -1813,6 +1835,11 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                     }
                     "interrupt" => Ok(json!({})),
                     "stop_task" => Ok(json!({"task_id":op.params["task_id"]})),
+                    "task_output" => command_output(value, op.params["after"].as_u64().unwrap_or(0), &|text| shared.scrub_for_view(text))
+                        .map(|mut reply| {
+                            reply["running"] = json!(tasks.state(op.params["task_id"].as_str().unwrap_or("")) == Some(true));
+                            reply
+                        }),
                     "context_detail" => context_detail(value, &shared),
                     _ => Err("Unsupported Claude reply".into()),
                 };
@@ -2008,6 +2035,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                 }
             }
             Some("assistant" | "user") => {
+                tasks.log(&frame, &|text| shared.scrub_for_view(text));
                 let has_tools = frame["message"]["content"]
                     .as_array()
                     .is_some_and(|blocks| {
@@ -2611,6 +2639,32 @@ for line in sys.stdin:
             assert!(!host.has_active_work(), "init alone is not a running turn");
         }
         assert!(turns.lock().unwrap().is_empty() && !dir.path().join("interrupted").exists());
+        host.shutdown();
+    }
+    #[test]
+    fn task_output_comes_from_claude_for_commands_and_from_the_log_for_agents() {
+        let body = format!(r#"if row['type']=='user':
+  emit({{'type':'system','subtype':'task_started','session_id':'{SESSION}','task_id':'b1','description':'Ticks','is_backgrounded':True,'task_type':'local_bash'}})
+  emit({{'type':'system','subtype':'task_started','session_id':'{SESSION}','task_id':'a1','tool_use_id':'call-1','description':'Map','prompt':'Map it','is_backgrounded':True,'task_type':'local_agent'}})
+  emit({{'type':'assistant','session_id':'{SESSION}','parent_tool_use_id':'call-1','message':{{'role':'assistant','content':[{{'type':'text','text':'mapping'}}]}}}})
+  emit({{'type':'result','session_id':'{SESSION}','is_error':False}})
+"#);
+        let output = "if sub=='get_task_output': response={'output':'tick 1\\ntick 2\\n','total_bytes':14,'truncated':False}";
+        let (_dir, host) = fixture_with_startup(&body, output, None);
+        observe(&host, true);
+        host.prompt("first", &mut |_| {});
+        wait_until("both tasks", || host.background_tasks().unwrap()["running"] == 2);
+        assert_eq!(host.call("task_output", &json!({"task_id":"b1"})).unwrap(),
+            json!({"text":"tick 1\ntick 2\n","next":14,"skipped":false,"running":true}));
+        assert_eq!(host.call("task_output", &json!({"task_id":"b1","after":7})).unwrap()["text"], "tick 2\n");
+        let log = host.call("task_output", &json!({"task_id":"a1"})).unwrap();
+        assert_eq!((log["rows"][0]["message"]["content"].as_str(), log["rows"][1]["message"]["content"][0]["text"].as_str()),
+            (Some("Map it"), Some("mapping")));
+        assert_eq!(host.call("task_output", &json!({"task_id":"gone"})).unwrap_err(), "Claude no longer keeps this task");
+        for params in [json!({}), json!({"task_id":"../b1"}), json!({"task_id":"b1","after":-1}), json!({"task_id":"b1","after":"0"})] {
+            assert!(host.call("task_output", &params).is_err(), "{params}");
+        }
+        assert!(!host.shared.failed.load(Ordering::Acquire), "looking at a task must not end the session");
         host.shutdown();
     }
     #[test]
