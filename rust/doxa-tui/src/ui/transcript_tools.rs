@@ -244,16 +244,18 @@ fn is_tool_row(paragraph: &str) -> bool {
     [" started", " finished", " failed"].iter().any(|status| row.contains(status))
 }
 
-/// A row's tool name and state. The first state word counts: what follows is
-/// the call's own input or output and can contain any of these words.
+/// A row's tool name and state. A row is `name state`, an optional duration,
+/// then ` · ` and the call's input or output. The output can contain any state
+/// word, and so can a name with spaces, so the last one before ` · ` counts.
 fn tool_state(row: &str) -> (&str, Outcome) {
     let row = row.split_once(RESTORED_TOOL_PREFIX).map_or(row, |(display, _)| display);
     let row = row.split_once(TOOL_ID_PREFIX).map_or(row, |(display, _)| display);
     let row = row.strip_prefix("Tool: ").or_else(|| row.strip_prefix("[Tool: "))
         .unwrap_or("Tool");
+    let head = row.split_once(" · ").map_or(row, |(head, _)| head);
     [(" started", Outcome::Running), (" finished", Outcome::Succeeded), (" failed", Outcome::Failed)]
-        .into_iter().filter_map(|(word, outcome)| row.find(word).map(|at| (at, outcome)))
-        .min_by_key(|(at, _)| *at)
+        .into_iter().filter_map(|(word, outcome)| head.rfind(word).map(|at| (at, outcome)))
+        .max_by_key(|(at, _)| *at)
         .map_or_else(|| (row.trim_end_matches(']'), Outcome::Running), |(at, outcome)| (&row[..at], outcome))
 }
 
@@ -1146,6 +1148,22 @@ mod tests {
             assert!(shown(&lines).contains("1 failed"), "a narrow pane keeps the failure: {}", shown(&lines));
             assert!(lines.iter().all(|line| line.width() <= 30));
         }
+    }
+
+    #[test]
+    fn a_state_word_in_a_name_or_an_output_is_not_the_state() {
+        for (row, name, outcome) in [
+            ("Tool: mcp__ci__get_failed_jobs finished · ok", "mcp__ci__get_failed_jobs", Outcome::Succeeded),
+            ("Tool: List failed jobs started", "List failed jobs", Outcome::Running),
+            ("Tool: List failed jobs finished (12ms) · 2 failed", "List failed jobs", Outcome::Succeeded),
+            ("Tool: Show finished runs failed · 3 finished", "Show finished runs", Outcome::Failed),
+            ("[Tool: Read]", "Read", Outcome::Running),
+        ] {
+            assert_eq!(tool_state(row), (name, outcome), "{row}");
+        }
+        let source = "**Assistant:**\n\nTool: List failed jobs started · all\n\nTool: List failed jobs finished · 2 failed";
+        let (lines, _) = render_with_cards(source, 80, None, None, &[]);
+        assert!(colors(&lines, "1 tool call · List failed jobs").iter().all(|color| *color == theme::SUCCESS), "{}", shown(&lines));
     }
 
     #[test]
