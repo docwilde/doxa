@@ -8,7 +8,7 @@ pub struct Bootstrap { child:Child,deadline:Instant,cancelled:bool }
 impl Bootstrap {
     pub fn request(runtime:&Path)->io::Result<Option<Self>> {
         if !doxa_peers::remote_policy::remote_enabled(){return Ok(None);}
-        let child=Command::new(std::env::current_exe()?).arg("__peernet-ensure").arg(runtime)
+        let child=Command::new(doxa_engines::review_worker::own_executable()?).arg("__peernet-ensure").arg(runtime)
             .current_dir(runtime).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         Ok(Some(Self{child,deadline:Instant::now()+Duration::from_secs(3),cancelled:false}))
     }

@@ -696,7 +696,7 @@ impl VendorHost {
                 metadata["conversation_engine"] = json!("router");
                 metadata["summary_target"] = routed.target.clone();
             }
-            let executable = std::env::current_exe().map_err(|_| "Native reviewer owner is unavailable")?;
+            let executable = doxa_engines::review_worker::own_executable().map_err(|_| "Native reviewer owner is unavailable")?;
             emit(json!({"type":"turn_started","data":{"operation":"compact","prompt":"/compact","original_messages":originals.len(),"compaction_semantics":"doxa_managed_summary"}}));
             // Pinned LORE supports provider authority names. Canonical router
             // storage and its exact source proof remain unchanged, and the

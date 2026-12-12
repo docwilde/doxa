@@ -163,7 +163,7 @@ impl Shared {
             return false;
         }
         let metadata = json!({"cwd":self.cwd,"session_id":self.session,"transcript":self.store.transcript_path(),"older":older});
-        std::env::current_exe().ok().is_some_and(|exe| {
+        doxa_engines::review_worker::own_executable().ok().is_some_and(|exe| {
             doxa_engines::review_worker::review(
                 &exe,
                 &metadata,
