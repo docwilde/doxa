@@ -191,6 +191,7 @@ impl App {
     pub(super) fn slash_suggestions(&self) -> Vec<(&str, &str)> {
         if self.focus != Focus::Prompt
             || self.slash_dismissed
+            || self.active_task_tab().is_some()
             || self.active_request_index().is_some()
             || self.stop_confirmation.is_some()
             || self.chip_info.is_some()

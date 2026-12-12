@@ -711,6 +711,7 @@ impl App {
 
     pub(crate) fn chips(&self, index: usize) -> Vec<(&'static str, String)> {
         let id = self.groups[index].active_id();
+        if let Some(view) = id.and_then(|id| self.task_view(id)) { return self.task_view_chips(view); }
         let identity = id.and_then(|id| self.session_identity.get(id));
         if self.pane_remote(index) {
             let host = id.and_then(|id| id.split_once('~').map(|pair| pair.0)).unwrap_or("hub");
@@ -923,6 +924,7 @@ impl App {
     }
 
     pub(super) fn tab_title<'a>(&'a self, id: &'a str) -> std::borrow::Cow<'a,str> {
+        if let Some(view) = self.task_view(id) { return std::borrow::Cow::Owned(Self::task_tab_title(view)); }
         let title=self.sessions.iter().find(|session| session.id == id)
             .map(|session| session.title.as_str()).unwrap_or(id);
         if crate::remote_client::valid_target(id){std::borrow::Cow::Owned(format!("◎ {title}"))}
@@ -1029,6 +1031,9 @@ impl App {
         match kind {
             "attachments"=>self.open_attachments(),
             "tasks" => self.open_tasks(group, None),
+            "task_stop" => self.stop_viewed_task(group),
+            "task_session" => self.show_task_session(group),
+            "task_facts" => {}
             "permission" => self.open_permission_picker(),
             "engine" => self.open_engine_picker(),
             "model" => self.open_model_picker(),
@@ -1048,9 +1053,10 @@ impl App {
                     .unwrap_or(layout.body);
                 let visible =
                     self.chip_window(group, usize::from(self.pane_regions(group, pane)[3].width));
-                let count = visible.len().saturating_sub(1).max(1);
+                let pinned = usize::from(visible.first().is_some_and(|chip| chip.0 == "tasks"));
+                let count = visible.len().saturating_sub(1 + pinned).max(1);
                 self.chip_offsets[group] =
-                    (self.chip_offsets[group] + count) % self.chips(group).len();
+                    (self.chip_offsets[group] + count) % (self.chips(group).len() - pinned).max(1);
             }
             kind => self.open_chip_info(kind, group),
         }
@@ -1095,9 +1101,13 @@ impl App {
         let budget = width.saturating_sub(chip_text("more", "+8").width() + 1);
         let mut shown = Vec::new();
         let mut used = 0;
-        let start = self.chip_offsets[index] % all.len();
-        for step in 0..all.len() {
-            let (kind, label) = &all[(start + step) % all.len()];
+        // Running tasks stay in sight while the other chips scroll.
+        let pinned = usize::from(all[0].0 == "tasks");
+        let turning = all.len() - pinned;
+        let start = self.chip_offsets[index] % turning.max(1);
+        let order = (0..pinned).chain((0..turning).map(|step| pinned + (start + step) % turning));
+        for position in order {
+            let (kind, label) = &all[position];
             let gap = usize::from(!shown.is_empty());
             let room = budget.saturating_sub(used + gap);
             if room < 3 {

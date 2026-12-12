@@ -4,11 +4,49 @@
 //! that started them has ended. This book turns them into one bounded snapshot
 //! that clients can replace wholesale.
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 
 const MAX_RUNNING: usize = 24;
 const MAX_FINISHED: usize = 10;
 const MAX_TITLE: usize = 160;
 const MAX_SUMMARY: usize = 240;
+
+/// One subagent's log, one text in it, and one reply. A reply must fit a
+/// protocol frame with room for JSON escapes.
+const MAX_LOG: usize = 256 * 1024;
+const MAX_LOG_TEXT: usize = 8 * 1024;
+const MAX_LOG_REPLY: usize = 40 * 1024;
+
+/// What a subagent was told and did, as message records a client can render
+/// like a conversation. Rows are numbered, so a client asks for news only.
+#[derive(Clone, Debug, Default)]
+struct TaskLog { rows: VecDeque<(Value, usize)>, next: u64, bytes: usize }
+
+impl TaskLog {
+    fn push(&mut self, role: &str, content: Value) {
+        let row = json!({"type":role,"message":{"role":role,"content":content}});
+        let size = row.to_string().len();
+        self.rows.push_back((row, size));
+        self.next += 1;
+        self.bytes += size;
+        while self.bytes > MAX_LOG && self.rows.len() > 1 {
+            if let Some((_, size)) = self.rows.pop_front() { self.bytes -= size; }
+        }
+    }
+
+    fn since(&self, after: u64) -> Value {
+        let first = self.next - self.rows.len() as u64;
+        let start = after.clamp(first, self.next);
+        let (mut rows, mut bytes) = (Vec::new(), 0);
+        for (row, size) in self.rows.iter().skip((start - first) as usize) {
+            if !rows.is_empty() && bytes + size > MAX_LOG_REPLY { break; }
+            bytes += size;
+            rows.push(row.clone());
+        }
+        let next = start + rows.len() as u64;
+        json!({"rows":rows,"next":next,"skipped":after < first,"more":next < self.next})
+    }
+}
 
 /// How urgently a changed snapshot should reach clients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,6 +67,10 @@ struct Task {
     ended_at: Option<u64>,
     tokens: Option<u64>,
     tool_uses: Option<u64>,
+    /// The call that started a subagent. Its own messages carry this ID.
+    call: Option<String>,
+    accepts_messages: bool,
+    log: TaskLog,
 }
 
 #[derive(Default)]
@@ -51,6 +93,17 @@ fn kind(task_type: &str) -> &'static str {
         "local_workflow" => "workflow",
         _ => "task",
     }
+}
+
+/// Scrub one text and cut it on a character boundary, keeping its lines.
+fn excerpt(raw: &str, scrub: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut end = raw.len().min(4 * MAX_LOG_TEXT);
+    while !raw.is_char_boundary(end) { end -= 1; }
+    let Some(clean) = scrub(&raw[..end]) else { return "[unavailable]".into(); };
+    if end == raw.len() && clean.len() <= MAX_LOG_TEXT { return clean; }
+    let mut end = clean.len().min(MAX_LOG_TEXT);
+    while !clean.is_char_boundary(end) { end -= 1; }
+    format!("{}\n[cut at {} KiB]", &clean[..end], MAX_LOG_TEXT / 1024)
 }
 
 /// Scrub, flatten to one line and cut on a character boundary.
@@ -99,14 +152,22 @@ impl TaskBook {
             agent_type: label(&frame["subagent_type"], 64, scrub),
             activity: String::new(), summary: String::new(),
             status: "running", started_at: now, ended_at: None, tokens: None, tool_uses: None,
+            call: task_id(&frame["tool_use_id"]), accepts_messages: frame["accepts_messages"] == true,
+            log: TaskLog::default(),
         };
+        let id = task.id.clone();
         // A continued agent reuses its ID, so a start always replaces the row.
+        // Its log goes on.
         match self.tasks.iter_mut().find(|old| old.id == task.id) {
             Some(old) => {
                 let started_at = if old.status == "running" { old.started_at } else { now };
-                *old = Task { started_at, ..task };
+                let log = std::mem::take(&mut old.log);
+                *old = Task { started_at, log, ..task };
             }
             None => self.tasks.push(task),
+        }
+        if let (Some(prompt), Some(task)) = (frame["prompt"].as_str(), self.tasks.iter_mut().find(|task| task.id == id)) {
+            if task.log.next == 0 { task.log.push("user", json!(excerpt(prompt, scrub))); }
         }
         Change::State
     }
@@ -175,7 +236,8 @@ impl TaskBook {
                         agent_type: label(&row["subagent_type"], 64, scrub),
                         activity: String::new(), summary: String::new(), status: "running",
                         started_at: row["start_time"].as_u64().filter(|start| *start <= now).unwrap_or(now),
-                        ended_at: None, tokens: None, tool_uses: None,
+                        ended_at: None, tokens: None, tool_uses: None, call: None,
+                        accepts_messages: row["accepts_messages"] == true, log: TaskLog::default(),
                     });
                     change = Change::State;
                 }
@@ -189,6 +251,67 @@ impl TaskBook {
             }
         }
         change
+    }
+
+    /// Keep what a subagent says and does, and what it is sent. `frame` is an
+    /// `assistant` or `user` message of any conversation in this CLI.
+    pub(crate) fn log(&mut self, frame: &Value, scrub: &dyn Fn(&str) -> Option<String>) {
+        let Some(blocks) = frame["message"]["content"].as_array() else { return; };
+        let Some(call) = frame["parent_tool_use_id"].as_str() else {
+            // Claude's own messages to an agent are not repeated in its stream.
+            for block in blocks.iter().filter(|block| block["type"] == "tool_use" && block["name"] == "SendMessage") {
+                let (Some(to), Some(text)) = (block["input"]["to"].as_str(), block["input"]["message"].as_str()) else { continue; };
+                if let Some(task) = self.tasks.iter_mut().find(|task| task.kind == "agent" && task.id == to) {
+                    task.log.push("user", json!(excerpt(text, scrub)));
+                }
+            }
+            return;
+        };
+        let Some(task) = self.tasks.iter_mut().find(|task| task.call.as_deref() == Some(call)) else { return; };
+        let role = if frame["type"] == "assistant" { "assistant" } else { "user" };
+        let content: Vec<_> = blocks.iter().filter_map(|block| match block["type"].as_str()? {
+            "text" => Some(json!({"type":"text","text":excerpt(block["text"].as_str()?, scrub)})),
+            "tool_use" => {
+                let input = match &block["input"] {
+                    Value::Object(fields) => fields.iter().take(32).map(|(key, value)| (key.clone(), match value {
+                        Value::String(text) => json!(excerpt(text, scrub)),
+                        Value::Number(_) | Value::Bool(_) | Value::Null => value.clone(),
+                        value => json!(excerpt(&value.to_string(), scrub)),
+                    })).collect::<serde_json::Map<_, _>>(),
+                    _ => Default::default(),
+                };
+                Some(json!({"type":"tool_use","id":block["id"],"name":block["name"],"input":input}))
+            }
+            "tool_result" => {
+                let text = match &block["content"] {
+                    Value::String(text) => text.clone(),
+                    Value::Array(parts) => parts.iter().filter_map(|part| match part["type"].as_str()? {
+                        "text" => part["text"].as_str().map(str::to_owned),
+                        "image" => Some("[image]".into()),
+                        _ => None,
+                    }).collect::<Vec<_>>().join("\n"),
+                    _ => String::new(),
+                };
+                Some(json!({"type":"tool_result","tool_use_id":block["tool_use_id"],
+                    "is_error":block["is_error"] == true,"content":excerpt(&text, scrub)}))
+            }
+            _ => None,
+        }).collect();
+        if !content.is_empty() { task.log.push(role, json!(content)); }
+    }
+
+    /// A subagent's log from row `after`. None for any other kind of task: the
+    /// CLI keeps those outputs itself.
+    pub(crate) fn agent_output(&self, id: &str, after: u64) -> Option<Value> {
+        let task = self.tasks.iter().find(|task| task.id == id && task.kind == "agent")?;
+        let mut reply = task.log.since(after);
+        reply["running"] = json!(task.status == "running");
+        Some(reply)
+    }
+
+    /// Whether a task is known, and whether it still runs.
+    pub(crate) fn state(&self, id: &str) -> Option<bool> {
+        self.tasks.iter().find(|task| task.id == id).map(|task| task.status == "running")
     }
 
     /// Work the turn was waiting for cannot outlive it. Children of a
@@ -274,8 +397,23 @@ impl Task {
         json!({"id":self.id,"parent_id":self.parent,"kind":self.kind,"title":self.title,
             "agent_type":self.agent_type,"activity":self.activity,"summary":self.summary,
             "status":self.status,"background":self.background,"started_at":self.started_at,
-            "ended_at":self.ended_at,"total_tokens":self.tokens,"tool_uses":self.tool_uses})
+            "ended_at":self.ended_at,"total_tokens":self.tokens,"tool_uses":self.tool_uses,
+            "accepts_messages":self.accepts_messages})
     }
+}
+
+/// The part of a command's output past byte `after`. Claude returns the last
+/// 8 KiB, so a slow client can miss a stretch in between.
+pub(crate) fn command_output(value: &Value, after: u64, scrub: &dyn Fn(&str) -> Option<String>) -> Result<Value, String> {
+    let output = value["output"].as_str().ok_or("Claude returned no output")?;
+    let total = value["total_bytes"].as_u64().unwrap_or(output.len() as u64);
+    let first = total.saturating_sub(output.len() as u64);
+    // An output that shrank was replaced. Start over.
+    let after = if after > total { 0 } else { after };
+    let mut start = after.saturating_sub(first) as usize;
+    while !output.is_char_boundary(start) { start += 1; }
+    let text = scrub(&output[start..]).ok_or("Task output could not be scrubbed")?;
+    Ok(json!({"text":text,"next":total,"skipped":after < first}))
 }
 
 #[cfg(test)]
@@ -290,6 +428,84 @@ mod tests {
     fn status(book: &TaskBook, id: &str) -> Option<String> {
         book.snapshot()["tasks"].as_array().unwrap().iter()
             .find(|row| row["id"] == id).map(|row| row["status"].as_str().unwrap().to_owned())
+    }
+
+    fn said(call: Option<&str>, kind: &str, content: Value) -> Value {
+        json!({"type":kind,"parent_tool_use_id":call,"message":{"role":kind,"content":content}})
+    }
+    fn agent_with_log() -> TaskBook {
+        let mut book = TaskBook::default();
+        book.observe(&json!({"subtype":"task_started","task_id":"a1","task_type":"local_agent","tool_use_id":"call-1",
+            "is_backgrounded":true,"accepts_messages":true,"description":"Map","prompt":"Map the parser"}), 1, &keep);
+        book
+    }
+
+    #[test]
+    fn a_subagent_log_holds_what_it_was_told_and_did_and_nothing_else() {
+        let mut book = agent_with_log();
+        book.log(&said(Some("call-1"), "assistant", json!([{"type":"thinking","thinking":"private"},
+            {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}])), &keep);
+        book.log(&said(Some("call-1"), "user", json!([{"type":"tool_result","tool_use_id":"t1",
+            "content":[{"type":"text","text":"1 failed"},{"type":"image"}],"is_error":true}])), &keep);
+        book.log(&said(Some("other"), "assistant", json!([{"type":"text","text":"another agent"}])), &keep);
+        book.log(&said(None, "assistant", json!([{"type":"text","text":"the session itself"},
+            {"type":"tool_use","name":"SendMessage","input":{"to":"a1","message":"Also check the lexer"}},
+            {"type":"tool_use","name":"SendMessage","input":{"to":"unknown","message":"lost"}}])), &keep);
+        let reply = book.agent_output("a1", 0).unwrap();
+        assert_eq!(reply["rows"], json!([
+            {"type":"user","message":{"role":"user","content":"Map the parser"}},
+            {"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}},
+            {"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"1 failed\n[image]"}]}},
+            {"type":"user","message":{"role":"user","content":"Also check the lexer"}}]));
+        assert_eq!((reply["next"].as_u64(), reply["skipped"].as_bool(), reply["more"].as_bool(), reply["running"].as_bool()),
+            (Some(4), Some(false), Some(false), Some(true)));
+        assert_eq!(book.agent_output("a1", 3).unwrap()["rows"].as_array().unwrap().len(), 1, "only the news");
+        assert_eq!(book.agent_output("a1", 4).unwrap()["rows"], json!([]));
+        assert!(book.agent_output("nope", 0).is_none());
+        assert_eq!(book.snapshot()["tasks"][0]["accepts_messages"], true);
+        // A message wakes a finished agent under its old ID. Its log goes on.
+        book.observe(&json!({"subtype":"task_notification","task_id":"a1","status":"completed"}), 5, &keep);
+        assert_eq!(book.agent_output("a1", 4).unwrap()["running"], false);
+        book.observe(&json!({"subtype":"task_started","task_id":"a1","task_type":"local_agent","tool_use_id":"call-2","prompt":"Map the parser"}), 6, &keep);
+        book.log(&said(Some("call-2"), "assistant", json!([{"type":"text","text":"back again"}])), &keep);
+        assert_eq!(book.agent_output("a1", 4).unwrap()["rows"][0]["message"]["content"][0]["text"], "back again");
+    }
+
+    #[test]
+    fn a_long_subagent_log_stays_bounded_scrubbed_and_within_one_frame() {
+        let mut book = agent_with_log();
+        let scrub = |text: &str| Some(text.replace("hunter2", "[REDACTED]"));
+        for index in 0..60 {
+            let text = format!("{index} hunter2 {}", "\u{1}é".repeat(6000));
+            book.log(&said(Some("call-1"), "assistant", json!([{"type":"text","text":text}])), &scrub);
+        }
+        assert!(book.tasks[0].log.bytes <= MAX_LOG);
+        let (mut after, mut seen, mut replies) = (0, 0, 0);
+        loop {
+            let reply = book.agent_output("a1", after).unwrap();
+            assert_eq!(reply["skipped"], replies == 0, "the oldest rows are gone, and the reply says so");
+            assert!(!reply.to_string().contains("hunter2"));
+            assert!(doxa_protocol::encode_line(&json!({"type":"reply","id":1,"ok":true,"data":reply}),
+                doxa_protocol::Direction::ServerToClient).is_ok());
+            seen += reply["rows"].as_array().unwrap().len();
+            (after, replies) = (reply["next"].as_u64().unwrap(), replies + 1);
+            if reply["more"] != true { break; }
+        }
+        assert_eq!((after, seen), (61, book.tasks[0].log.rows.len()));
+        assert!(book.agent_output("a1", 999).unwrap()["rows"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn command_output_continues_where_the_client_stopped() {
+        let tail = |output: &str, total: u64| json!({"output":output,"total_bytes":total});
+        let read = |value: &Value, after| command_output(value, after, &keep).unwrap();
+        assert_eq!(read(&tail("tick 1\ntick 2\n", 14), 7), json!({"text":"tick 2\n","next":14,"skipped":false}));
+        assert_eq!(read(&tail("tick 1\n", 7), 7)["text"], "");
+        assert_eq!(read(&tail("later\n", 9000), 100), json!({"text":"later\n","next":9000,"skipped":true}), "missed a stretch");
+        assert_eq!(read(&tail("new\n", 4), 50), json!({"text":"new\n","next":4,"skipped":false}), "a replaced output starts over");
+        assert_eq!(read(&tail("éé", 4), 1)["text"], "é", "never half a character");
+        assert!(command_output(&json!({}), 0, &keep).is_err());
+        assert!(command_output(&tail("x", 1), 0, &|_| None).is_err(), "unscrubbed output is withheld");
     }
 
     /// Frame order and fields recorded from Claude Code 2.1.346.

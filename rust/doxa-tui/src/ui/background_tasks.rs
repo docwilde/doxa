@@ -32,6 +32,7 @@ pub(super) struct Task {
     started_at: u64,
     ended_at: Option<u64>,
     tokens: Option<u64>,
+    accepts_messages: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -81,6 +82,7 @@ impl Task {
             agent_type: text("agent_type"), activity: text("activity"), summary: text("summary"),
             status: text("status"), started_at: row["started_at"].as_u64()?,
             ended_at: row["ended_at"].as_u64(), tokens: row["total_tokens"].as_u64(),
+            accepts_messages: row["accepts_messages"] == true,
         })
     }
 
@@ -89,6 +91,14 @@ impl Task {
     fn glyph(&self) -> &'static str {
         match self.kind.as_str() { "agent" => "◆", "shell" => "$", "workflow" => "»", _ => "•" }
     }
+
+    /// What a task's own tab needs: title, whether it is a subagent, whether
+    /// that takes messages, and whether it still runs.
+    pub(super) fn view_facts(&self) -> (String, bool, bool, bool) {
+        (self.title.clone(), self.kind == "agent", self.accepts_messages, self.running())
+    }
+
+    pub(super) fn facts_now(&self) -> String { self.facts(now_ms()) }
 
     fn time(&self, now: u64) -> String { elapsed(self.started_at, self.ended_at.unwrap_or(now)) }
 
@@ -162,8 +172,13 @@ impl App {
         if self.task_picker.as_ref().is_some_and(|picker| picker.session_id == id) { self.task_picker = None; }
     }
 
+    pub(super) fn listed_task(&self, session: &str, task: &str) -> Option<&Task> {
+        self.background_tasks.get(session)?.tasks.iter().find(|row| row.id == task)
+    }
+
+    /// A task's own tab counts the tasks of the session it belongs to.
     pub(super) fn running_tasks(&self, id: &str) -> usize {
-        self.background_tasks.get(id).map_or(0, |list| list.running)
+        self.background_tasks.get(self.tab_session(id)).map_or(0, |list| list.running)
     }
 
     /// The count for the status line below the prompt, while anything runs.
@@ -215,7 +230,7 @@ impl App {
         let icons = self.preferences.on("nerd_font");
         let fleet = self.fleet_rail_prefix(id);
         if !fleet.is_empty() { return fleet.len() - fleet.trim_start().len() + 4; }
-        let tabs = self.groups.iter().any(|group| group.tabs.len() > 1 && group.tabs.iter().any(|tab| tab == id));
+        let tabs = self.groups.iter().any(|group| group.session_tabs().count() > 1 && group.tabs.iter().any(|tab| tab == id));
         match (tabs, icons) { (false, _) => 4, (true, true) => 6, (true, false) => 8 }
     }
 
@@ -254,7 +269,7 @@ impl App {
     }
 
     pub(super) fn open_tasks(&mut self, group: usize, task: Option<String>) {
-        let Some(id) = self.groups.get(group).and_then(|group| group.active_id()).map(str::to_owned) else {
+        let Some(id) = self.groups.get(group).and_then(|group| group.active_id()).map(|id| self.tab_session(id).to_owned()) else {
             self.notice = "Select a live session to inspect its tasks".into();
             return;
         };
@@ -314,9 +329,16 @@ impl App {
             KeyCode::Home => self.pick_task(0),
             KeyCode::End => self.pick_task(count.saturating_sub(1)),
             KeyCode::Char('x' | 'X') | KeyCode::Delete => self.stop_picked_task(armed),
+            KeyCode::Enter => self.view_picked_task(),
             _ => return false,
         }
         true
+    }
+
+    fn view_picked_task(&mut self) {
+        let Some(task) = self.picked_tasks().get(self.picked_index()).map(|task| task.id.clone()) else { return; };
+        let Some(session) = self.task_picker.as_ref().map(|picker| picker.session_id.clone()) else { return; };
+        self.open_task_view(&session, &task);
     }
 
     /// Stopping discards an agent's unfinished work, so ask for X twice.
@@ -354,7 +376,10 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if !menu.contains(Position::new(mouse.column, mouse.row)) =>
                 self.task_picker = None,
-            MouseEventKind::Down(MouseButton::Left) => { self.hover_task(menu, mouse.row); }
+            MouseEventKind::Down(MouseButton::Left) => if self.task_row_at(menu, mouse.row).is_some() {
+                self.hover_task(menu, mouse.row);
+                self.view_picked_task();
+            },
             MouseEventKind::ScrollUp => self.pick_task(index.saturating_sub(1)),
             MouseEventKind::ScrollDown => self.pick_task((index + 1).min(self.picked_tasks().len().saturating_sub(1))),
             _ => return false,
@@ -362,13 +387,16 @@ impl App {
         true
     }
 
-    pub(super) fn hover_task(&mut self, menu: Rect, row: u16) -> bool {
+    fn task_row_at(&self, menu: Rect, row: u16) -> Option<usize> {
         let first = menu.y + 2;
         let visible = Self::task_rows(menu);
-        if row < first || usize::from(row - first) >= visible { return false; }
-        let selected = self.picked_index();
-        let index = super::chooser_visible_start(&self.chooser_view_start, selected, visible) + usize::from(row - first);
-        if index >= self.picked_tasks().len() || index == selected { return false; }
+        if row < first || usize::from(row - first) >= visible { return None; }
+        let index = super::chooser_visible_start(&self.chooser_view_start, self.picked_index(), visible) + usize::from(row - first);
+        (index < self.picked_tasks().len()).then_some(index)
+    }
+
+    pub(super) fn hover_task(&mut self, menu: Rect, row: u16) -> bool {
+        let Some(index) = self.task_row_at(menu, row).filter(|index| *index != self.picked_index()) else { return false; };
         self.pick_task(index);
         true
     }
@@ -383,7 +411,7 @@ impl App {
             else if let Some(title) = name(&picker.armed) { format!(" Press X again to stop {title} · Esc keep it running") }
             else if list.is_none() { " This session does not report background tasks · Esc close".into() }
             else if tasks.is_empty() { " No background tasks in this session · Esc close".into() }
-            else { " X stop selected · ↑↓ select · Esc close".into() };
+            else { " Enter open · X stop selected · ↑↓ select · Esc close".into() };
         let header_style = if picker.armed.is_some() { Style::default().fg(theme::WARNING).add_modifier(Modifier::BOLD) }
             else { Style::default() };
         let mut lines = vec![Line::styled(clipped_title(&header, width).0, header_style)];
@@ -418,7 +446,8 @@ impl App {
         super::render::draw_menu_scrollbar(frame, area, tasks.len(), visible, start);
     }
 
-    /// Open the session a rail row belongs to, then its task list.
+    /// Open the session a rail row belongs to, then the task's own tab. The
+    /// "more" row opens the task list.
     pub(super) fn open_rail_task(&mut self, session: usize, task: Option<usize>) {
         let task = task.and_then(|task| self.rail_task(session, task)).map(|task| task.id.clone());
         self.rail_selected = self.rail_order().iter().position(|visible| *visible == session).unwrap_or(0);
@@ -426,7 +455,10 @@ impl App {
         self.open_selected();
         if self.groups[self.active_group].active_id() == Some(id.as_str()) {
             self.focus = Focus::Prompt;
-            self.open_tasks(self.active_group, task);
+            match task {
+                Some(task) => self.open_task_view(&id, &task),
+                None => self.open_tasks(self.active_group, None),
+            }
         }
     }
 }
@@ -527,6 +559,23 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_the_chips_never_hides_the_running_tasks() {
+        let mut app = app(&["s"]);
+        event(&mut app, "s", "background_tasks", snapshot(vec![task("a1", None, "agent", "Job", "running")]));
+        let all = app.chips(0).len();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..all * 2 {
+            let window = app.chip_window(0, 40);
+            assert_eq!(window[0], ("tasks", "Tasks 1".into()));
+            assert_eq!(window.last().unwrap().0, "more");
+            assert_eq!(window.iter().filter(|chip| chip.0 == "tasks").count(), 1);
+            seen.extend(window.iter().map(|chip| chip.0));
+            app.chip_offsets[0] += 1;
+        }
+        assert_eq!(seen.len(), all + 1, "every other chip still comes round");
+    }
+
+    #[test]
     fn status_line_below_the_prompt_counts_running_tasks() {
         let mut app = app(&["s", "t"]);
         // The bottom row of the pane, below the prompt box.
@@ -556,15 +605,14 @@ mod tests {
         assert_eq!(rail(&app)[..6], ["  Work", "▸ [T] Title s", "    ├ ◆ Map code 2m", "      └ ◆ Read docs 2m",
             "    └ $ cargo test 2m", "  Title t"]);
         assert_eq!(app.rail_order(), order, "tasks must not change which sessions the keyboard selects");
-        // A click opens the owning session with that task selected.
+        // A click opens the owning session and that task's tab.
         event(&mut app, "t", "background_tasks", snapshot(vec![
             task("c1", None, "agent", "First", "running"), task("c2", None, "agent", "Second", "running")]));
         let row = app.rail_rows().iter().position(|row| matches!(row, RailRow::Task { session: 1, task: 1 })).unwrap();
         let area = app.layout(app.size).rail.unwrap();
         click(&mut app, area.x + 8, area.y + 1 + row as u16);
-        assert_eq!(app.groups[app.active_group].active_id(), Some("t"));
-        let picker = app.task_picker.as_ref().unwrap();
-        assert_eq!((picker.session_id.as_str(), picker.selected.as_deref()), ("t", Some("c2")));
+        assert_eq!(app.groups[app.active_group].active_id(), Some("task:t:c2"));
+        assert!(app.task_picker.is_none());
     }
 
     #[test]

@@ -148,7 +148,7 @@ impl App {
         let pane = self.groups.get(self.active_group).ok_or("select a local project pane")?;
         if pane.tabs.is_empty() { return Err("select a local project pane".into()); }
         let mut root: Option<PathBuf> = None;
-        for id in &pane.tabs {
+        for id in pane.session_tabs() {
             if self.offline_ids.contains(id) || !self.sessions.iter().any(|session| session.id == *id) {
                 return Err("project label unchanged: pane contains an offline or missing tab".into());
             }
@@ -198,7 +198,7 @@ impl App {
     /// active row carries the count and names a hidden source when it wins.
     pub(super) fn pane_signal(&self, active_id: &str) -> Option<PaneSignal> {
         let group = self.groups.iter().find(|group| group.active_id() == Some(active_id))?;
-        if group.tabs.len() < 2 { return None; }
+        if group.session_tabs().count() < 2 { return None; }
         let mut winner: Option<(u8, usize, &str)> = None;
         for (tab, id) in group.tabs.iter().enumerate() {
             let Some(index) = self.sessions.iter().position(|session| &session.id == id) else { continue };
@@ -213,7 +213,7 @@ impl App {
             .then(|| self.sessions.iter().find(|session| session.id == source)
                 .map(|session| (tab + 1, safe_label(&session.title)))
                 .unwrap_or_else(|| (tab + 1, safe_label(source))));
-        Some(PaneSignal { count: group.tabs.len(), rank, hidden_source })
+        Some(PaneSignal { count: group.session_tabs().count(), rank, hidden_source })
     }
 
     pub(super) fn rail_project_label(&self, index: usize) -> &str {
@@ -242,7 +242,7 @@ impl App {
     pub(super) fn pane_project_marker(&self, group: usize) -> &'static str {
         let Some(pane) = self.groups.get(group) else { return " [root?]" };
         let mut root: Option<&Path> = None;
-        for id in &pane.tabs {
+        for id in pane.session_tabs() {
             let Some(candidate) = self.project_roots.get(id).map(PathBuf::as_path) else { return " [root?]" };
             if root.is_some_and(|known| known != candidate) { return " [mixed]"; }
             root = Some(candidate);

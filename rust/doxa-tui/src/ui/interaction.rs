@@ -1426,6 +1426,7 @@ impl App {
                     self.insert_input(c)
                 }
             }
+            KeyCode::Enter if self.focus == Focus::Prompt && self.submit_task_message() => true,
             KeyCode::Enter if self.focus == Focus::Prompt => {
                 if !self.input.is_empty() || self.prompt_attachments.get(&self.prompt_owner()).is_some_and(|v|!v.is_empty()) {
                     if self.groups[self.active_group].active_id().is_some_and(|id|self.offline_ids.contains(id))&&self.prompt_attachments.get(&self.prompt_owner()).is_some_and(|v|!v.is_empty()) {self.notice="Resume the session before sending attachments · draft retained".into();return true;}

@@ -43,6 +43,8 @@ pub enum WorkerCommand {
     RemoteHistory(String, u64),
     QueueCancel(String, String),
     StopTask(String, String),
+    /// Session, task and the position reached so far.
+    TaskOutput(String, String, u64),
     Status(String),
     RefreshBilling(String),
     Stop(String),
@@ -268,7 +270,7 @@ pub(crate) fn connect_sessions_inner(sessions:&[Session],readonly_restore:bool)-
                 | WorkerCommand::Models(id) | WorkerCommand::SetModel(id, _) | WorkerCommand::SetEffort(id, _)
                 | WorkerCommand::SetPermissionMode(id, _) | WorkerCommand::SetIsolation(id, _) | WorkerCommand::QueueList(id) | WorkerCommand::ContextDetail(id) | WorkerCommand::Status(id)
                 | WorkerCommand::Branch(id, _) | WorkerCommand::RefreshBilling(id)
-                | WorkerCommand::StopTask(id, _) | WorkerCommand::QueueCancel(id, _) | WorkerCommand::RemoteHistory(id,_) => id,
+                | WorkerCommand::TaskOutput(id, _, _) | WorkerCommand::StopTask(id, _) | WorkerCommand::QueueCancel(id, _) | WorkerCommand::RemoteHistory(id,_) => id,
                 WorkerCommand::Message(id, _, _) | WorkerCommand::Stop(id)
                 | WorkerCommand::FinalizeForClear(id) => id,
                 WorkerCommand::Launch(_, _, _) | WorkerCommand::Attach(_, _) | WorkerCommand::AttachRuntime(_,_,_) => unreachable!(),
@@ -330,6 +332,7 @@ pub(crate) fn rejection_frame(command: WorkerCommand, message: &str) -> WorkerFr
         WorkerCommand::Status(session_id) | WorkerCommand::RefreshBilling(session_id) => WorkerFrame::TelemetryUnavailable { session_id },
         WorkerCommand::QueueCancel(id, queue_id) => command_frame(id, CommandResult::QueueCancel { status, queue_id }),
         WorkerCommand::StopTask(id, task_id) => command_frame(id, CommandResult::StopTask { status, task_id }),
+        WorkerCommand::TaskOutput(id, task_id, _) => command_frame(id, CommandResult::TaskOutput { status, task_id, output: Value::Null }),
         WorkerCommand::Stop(id) => command_frame(id, CommandResult::Stop { status, for_clear: false }),
         WorkerCommand::FinalizeForClear(id) => command_frame(id, CommandResult::Stop { status, for_clear: true }),
     }
@@ -650,6 +653,24 @@ fn worker_loop(
                     };
                     if frames.send(command_frame(id, frame)).is_err() { return; }
                     if matches!(result, Err(TransportError::Closed)) { return; }
+                }
+                Ok(WorkerCommand::TaskOutput(id, task_id, after)) => {
+                    let result = if id == session_id {
+                        let mut params = Map::new();
+                        params.insert("task_id".into(), Value::String(task_id.clone()));
+                        params.insert("after".into(), Value::from(after));
+                        client.call("task_output", params)
+                    } else { Err(TransportError::Malformed("task target is not attached")) };
+                    cursor.store(client.cursor, Ordering::Relaxed);
+                    let closed = matches!(result, Err(TransportError::Closed));
+                    if closed {
+                        if let Some(guard) = roster_guard { revoke(guard); }
+                    }
+                    let (status, output) = match result {
+                        Ok(reply) => (ReplyStatus::from_wire(&reply), reply),
+                        Err(error) => (ReplyStatus::failed(error.to_string()), Value::Null),
+                    };
+                    if frames.send(command_frame(id, CommandResult::TaskOutput { status, task_id, output })).is_err() || closed { return; }
                 }
                 Ok(WorkerCommand::StopTask(id, task_id)) => {
                     let result = if id == session_id {

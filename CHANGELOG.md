@@ -5,6 +5,22 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.97 — 2026-12-12
+
+**Live view of background tasks**
+
+- Select a task in the rail or in **`/tasks`** to open it in a tab beside its session. A command shows its output as it runs, a subagent its instructions, text and tool calls.
+- Type in a subagent's tab to send it a message. Its session passes the text on, which takes a short turn, and waits for a turn that is already running. A command takes no input.
+- End either kind with the tab's **`Stop`** chip, pressed twice. Closing the tab leaves the task running. Task tabs are not restored after a restart.
+
+**Task count**
+
+- Fix the **`Tasks N`** chip above the prompt disappearing when the other chips are scrolled in a narrow pane.
+
+**Not covered**
+
+- Claude sessions on this machine only. A command's output needs a Claude Code version that can report it; 2.1.346 does.
+
 ## 2.0.0-beta.96 — 2026-12-12
 
 **Background tasks**
