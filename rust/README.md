@@ -114,10 +114,10 @@ Unknown roots and conflicting labels keep the neutral style.
 ### Background tasks
 
 Claude can run subagents and shell commands in the background. While any of them
-run, the status bar shows a **Tasks** chip with their number, and the rail lists
-each one below its session with its running time: `◆` marks a subagent and `$` a
-command. A subagent's own subagents are indented below it. The rail shows up to
-five tasks per session; `+N more` stands for the rest.
+run, a **Tasks** chip above the prompt and the status line below it show their
+number, and the rail lists each one below its session with its running time: `◆`
+marks a subagent and `$` a command. A subagent's own subagents are indented below
+it. The rail shows up to five tasks per session; `+N more` stands for the rest.
 
 Open the list with `/tasks`, the chip or a rail row. It shows each task's kind,
 state, running time, tokens and current activity, and keeps the last ten finished

@@ -2789,8 +2789,15 @@ impl App {
         } else {
             format!(" {status}")
         };
+        // First, because a long notice runs past the edge of the pane.
+        let mut status_spans = Vec::new();
+        if let Some(tasks) = self.running_tasks_label(id) {
+            status_spans.push(Span::styled(format!(" {tasks}"), Style::default().fg(theme::ACCENT)));
+            status_spans.push(Span::raw(" ·"));
+        }
+        status_spans.push(Span::raw(status_line));
         frame.render_widget(
-            Paragraph::new(status_line)
+            Paragraph::new(Line::from(status_spans))
                 .style(Style::default().fg(if auth.is_some() {theme::ERROR} else {theme::SECONDARY}).bg(theme::RAISED)),
             Rect {
                 height: 1,

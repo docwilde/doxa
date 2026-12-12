@@ -166,6 +166,15 @@ impl App {
         self.background_tasks.get(id).map_or(0, |list| list.running)
     }
 
+    /// The count for the status line below the prompt, while anything runs.
+    pub(super) fn running_tasks_label(&self, id: &str) -> Option<String> {
+        match self.running_tasks(id) {
+            0 => None,
+            1 => Some("1 task running".into()),
+            count => Some(format!("{count} tasks running")),
+        }
+    }
+
     /// Elapsed times change once a second. A task can run for hours, so do not
     /// redraw at spinner speed.
     pub(super) fn tick_tasks(&mut self, now: Instant) -> bool {
@@ -515,6 +524,26 @@ mod tests {
         assert_eq!(tasks_chip(&app), None);
         let screen = painted(&app).join("\n");
         assert!(screen.contains("completed 2m 00s") && screen.contains("All checks passed"), "{screen}");
+    }
+
+    #[test]
+    fn status_line_below_the_prompt_counts_running_tasks() {
+        let mut app = app(&["s", "t"]);
+        // The bottom row of the pane, below the prompt box.
+        let status = |app: &App| painted(app)[usize::from(app.layout(app.size).body.bottom()) - 1].clone();
+        let running = |count: usize| snapshot((0..count).map(|index|
+            task(&format!("a{index}"), None, "agent", "Job", "running")).collect());
+        assert!(!status(&app).contains("running"), "{}", status(&app));
+        event(&mut app, "s", "background_tasks", running(1));
+        assert!(status(&app).contains(" 1 task running · "), "{}", status(&app));
+        // A notice longer than the pane must not hide the count.
+        app.notice = "A long notice ".repeat(20);
+        event(&mut app, "s", "background_tasks", running(12));
+        assert!(status(&app).contains(" 12 tasks running · A long notice"), "{}", status(&app));
+        // Tasks of a session in no pane stay out of this pane's line.
+        event(&mut app, "s", "background_tasks", running(0));
+        event(&mut app, "t", "background_tasks", running(3));
+        assert!(!status(&app).contains("running"), "{}", status(&app));
     }
 
     #[test]

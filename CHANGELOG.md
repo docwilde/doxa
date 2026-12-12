@@ -5,6 +5,13 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.96 — 2026-12-12
+
+**Background tasks**
+
+- Show the number of running tasks in the status line below the prompt, for example **`2 tasks running`**. Each pane counts its own session, and the line shows nothing while no task runs.
+- The **`Tasks N`** chip above the prompt and the rows below each session in the rail stay as they were. Claude sessions only; no other engine reports background work to DOXA yet.
+
 ## 2.0.0-beta.95 — 2026-12-12
 
 **LORE**
