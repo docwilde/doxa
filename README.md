@@ -44,7 +44,7 @@ Choose an installed engine in place of `codex`. Install Claude Code and run `dox
 
 ## Recent development
 
-DOXA **2.0.0-beta.102** includes **LORE 0.62.41** and protected **Codex 0.172.0**.
+DOXA **2.0.0-beta.103** includes **LORE 0.62.44** and protected **Codex 0.172.0**.
 
 - **Background tasks.** Running Claude subagents and background commands appear below their session in the rail, as a **Tasks** chip above the prompt and as a count in the status line below it. Select one to follow its output live in its own tab, message a subagent, or stop it. [Background tasks](rust/README.md#background-tasks).
 - **Claude sign-in.** Claude Code manages its own credentials for DOXA’s private profile. Use `doxa auth login claude`, `doxa auth status claude`, or `doxa auth logout claude`. [Runtime setup](rust/README.md#install-and-build).
