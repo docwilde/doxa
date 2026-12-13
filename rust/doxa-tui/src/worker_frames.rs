@@ -157,6 +157,9 @@ pub enum CommandResult {
         status: ReplyStatus,
         task_id: String,
     },
+    AcceptUnknownSpend {
+        status: ReplyStatus,
+    },
     TaskOutput {
         status: ReplyStatus,
         task_id: String,
@@ -336,6 +339,7 @@ impl CommandResult {
             Self::StopTask { status, task_id } => {
                 ("stop_task_reply", status, json!({"task_id":task_id}))
             }
+            Self::AcceptUnknownSpend { status } => ("accept_unknown_spend_reply", status, json!({})),
             Self::TaskOutput { status, task_id, output } => {
                 ("task_output_reply", status, json!({"task_id":task_id,"output":output}))
             }

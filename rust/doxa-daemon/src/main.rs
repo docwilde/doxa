@@ -439,6 +439,26 @@ fn owned_directory(path: &Path) -> io::Result<()> {
 /// the same conversation state. Keep the file: unlinking a held lock would let
 /// another process create and lock a different inode before shutdown finishes.
 struct SessionClaim { _file: File }
+/// A Claude process whose daemon was killed keeps the claim until it has ended:
+/// about a second, at most four.
+const ORPHAN_WAIT: Duration = Duration::from_secs(8);
+/// Remove what a killed daemon left behind. Only an entry that names this
+/// session and a process that no longer exists is a leftover. Everything else
+/// stays, and the start is refused.
+fn clear_dead_registration(runtime: &Path, path: &Path, session_id: &str) -> bool {
+    let Some(entry) = doxa_state::read_registry_entry(path, true).ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()) else { return false; };
+    let Some(pid) = entry["pid"].as_i64().and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 0) else { return false; };
+    let gone = unsafe { libc::kill(pid, 0) } != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    if entry["session_id"] != session_id || !gone { return false; }
+    for kind in ["daemon", "peer"] {
+        use std::os::unix::fs::FileTypeExt;
+        // The names carry the dead process's ID, so they are nobody else's.
+        let socket = runtime.join(format!("{kind}-{}-{pid}.sock", &session_id[..session_id.len().min(8)]));
+        if fs::symlink_metadata(&socket).is_ok_and(|meta| meta.file_type().is_socket()) { let _ = fs::remove_file(socket); }
+    }
+    fs::remove_file(path).is_ok()
+}
 impl SessionClaim {
     fn acquire(runtime: &Path, session_id: &str) -> io::Result<Self> {
         owned_directory(runtime)?;
@@ -452,18 +472,28 @@ impl SessionClaim {
             || meta.nlink() != 1 || meta.permissions().mode() & 0o077 != 0 {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe session claim file"));
         }
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let entry = dir.join(format!("{session_id}.json"));
+        let deadline = Instant::now() + ORPHAN_WAIT;
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::WouldBlock {
+            if error.kind() != io::ErrorKind::WouldBlock { return Err(error); }
+            // With a live daemon there is nothing to wait for.
+            let live = doxa_state::read_registry_entry(&entry, true).ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|entry| entry["pid"].as_i64()).and_then(|pid| i32::try_from(pid).ok())
+                .is_some_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0);
+            if live || Instant::now() >= deadline {
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists, "session is already active"));
             }
-            return Err(error);
+            std::thread::sleep(Duration::from_millis(50));
         }
+        doxa_claude::cli::hold_session_lock(file.as_raw_fd());
         // An older daemon may already own this ID without participating in
         // the new claim protocol. Refuse before opening its saved host state.
-        // Any entry, including a dangling symlink, also preserves the old
-        // fail-closed behavior for stale or unsafe registry paths.
-        match fs::symlink_metadata(dir.join(format!("{session_id}.json"))) {
+        // Any other entry, including a dangling symlink, also preserves the
+        // old fail-closed behavior for unsafe registry paths.
+        match fs::symlink_metadata(&entry) {
+            Ok(_) if clear_dead_registration(runtime, &entry, session_id) => {},
             Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists,
                 "session registry entry already exists")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {},

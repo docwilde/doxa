@@ -161,8 +161,22 @@ impl Shared {
     /// No turn is running and all its records are saved. A session that was
     /// never prompted has nothing to mark.
     fn checkpoint_finished(&self) -> bool {
-        !self.failed.load(Ordering::Acquire)
-            && (!self.store.transcript_path().exists() || self.checkpoint(false).is_ok())
+        if self.failed.load(Ordering::Acquire) {
+            self.save_halt();
+            return false;
+        }
+        !self.store.transcript_path().exists() || self.checkpoint(false).is_ok()
+    }
+    /// Tell a turn that DOXA stopped itself from one that was cut off: its
+    /// session stays closed. After a finished turn there is nothing to tell.
+    /// The saved fields are scrubbed and the reason is ours, so this works
+    /// without LORE, whose failure may be the reason.
+    fn save_halt(&self) {
+        let running = self.store.read_thread().ok().flatten().is_some_and(|saved| saved["turn_incomplete"] == true);
+        if let Some(reason) = self.failure_reason().filter(|_| running) {
+            let halted = json!({ "halted": reason });
+            let _ = self.store.try_write_thread(halted.as_object().unwrap().clone(), |text| Ok(text.to_owned()));
+        }
     }
     /// Save a changed setting, and leave as it is whether a turn is running.
     /// Before the first prompt there is nothing to resume; that prompt saves it.
@@ -234,6 +248,7 @@ pub struct ClaudeHost {
     worker: Mutex<Option<JoinHandle<()>>>,
     shared: Arc<Shared>,
     admission: Mutex<()>,
+    opening_cost: Option<(String, f64)>,
 }
 fn init_request() -> Value {
     json!({"subtype":"initialize","sdkMcpServers":["doxa"],"hooks":{"PreCompact":[{"hookCallbackIds":["doxa_pre_compact"],"timeout":200}],"UserPromptSubmit":[{"hookCallbackIds":["doxa_prompt_context"],"timeout":10}]}})
@@ -256,6 +271,21 @@ fn startup_control(
     shared: &Shared,
     deadline: Instant,
     cancel: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    // A reopened Claude reports commands that ended meanwhile as a turn of its
+    // own, at once and in between. The broker handles that.
+    let mut others = Vec::new();
+    let reply = startup_reply(cli, request, shared, deadline, cancel, &mut others);
+    cli.set_aside(others);
+    reply
+}
+fn startup_reply(
+    cli: &mut Cli,
+    request: Value,
+    shared: &Shared,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+    others: &mut Vec<Value>,
 ) -> Result<Value, String> {
     if cancel.is_some_and(|cancel|cancel.load(Ordering::Acquire)) { return Err("Claude startup cancelled".into()); }
     let id = cli
@@ -295,7 +325,10 @@ fn startup_control(
                     let _ = update_quota(shared, &limit);
                 }
             }
-            Ok(frame) if frame["type"] == "system" => {}
+            // Before `init` the frames do not belong to a confirmed session yet.
+            Ok(frame) if frame["type"] == "system" && frame["subtype"] != "init" && others.is_empty() => {}
+            Ok(frame) if others.len() < 4096
+                && matches!(frame["type"].as_str(), Some("system" | "user" | "assistant" | "stream_event" | "result")) => others.push(frame),
             Ok(_) => return Err("unexpected Claude startup frame".into()),
             Err(Error::Timeout) => {}
             Err(_) => {
@@ -412,12 +445,22 @@ impl ClaudeHost {
             {
                 return Err("Claude resume identity changed; restore refused".into());
             }
-            if old["turn_incomplete"] != false {
-                return Err("The last turn of this Claude session was cut off before it was saved; restore refused".into());
+            if let Some(reason) = old["halted"].as_str() {
+                return Err(format!("DOXA stopped this Claude session: {reason}; restore refused"));
             }
-            store
-                .verify_thread_checkpoint(&old)
-                .map_err(|_| "Claude durable transcript boundary changed")?;
+            if old["turn_incomplete"] != false {
+                // DOXA ended during a turn. No process of the session is left:
+                // this daemon holds its claim, which the CLI's guard keeps.
+                store.close_cut_off_turn(&old, &cwd, &crate::iso_now(), |s| lore.scrub(s).map_err(io::Error::other))
+                    .map_err(|_| "The last turn of this Claude session was cut off and its transcript is damaged; restore refused")?;
+                let finished = json!({"turn_incomplete":false});
+                store.try_write_thread(finished.as_object().unwrap().clone(), |s| lore.scrub(s).map_err(io::Error::other))
+                    .map_err(|_| "Claude checkpoint write failed")?;
+            } else {
+                store
+                    .verify_thread_checkpoint(&old)
+                    .map_err(|_| "Claude durable transcript boundary changed")?;
+            }
             provider_session = old["thread_id"].as_str().unwrap().to_owned();
             if requested_model.is_none() {
                 requested_model = old["model"].as_str().map(str::to_owned)
@@ -534,13 +577,15 @@ impl ClaudeHost {
         if shared.routed {shared.persist(json!({"type":"router_worker","session_id":session_id}))?;}
         let (tx, rx) = mpsc::channel();
         let owned = shared.clone();
-        let launch = ClaudeLaunch { executable:executable.to_owned(),cwd:workspace,config_dir:home,plugins };
-        let worker = thread::spawn(move || broker(cli, rx, owned, Some(launch)));
+        let launch = ClaudeLaunch { executable:executable.to_owned(),cwd:workspace,config_dir:home,plugins,resumed:resume };
+        let spent = if resume { starting_cost(&mut cli, &shared, startup_cancel) } else { Some(0.0) };
+        let worker = thread::spawn(move || broker(cli, rx, owned, Some(launch), spent));
         Ok(Self {
             commands: tx,
             worker: Mutex::new(Some(worker)),
             shared,
             admission: Mutex::new(()),
+            opening_cost: spent.map(|spent| (provider_session, spent)),
         })
     }
     fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -577,14 +622,14 @@ impl ClaudeHost {
     }
     fn prompt_impl_images(&self,text:&str,images:&[doxa_input::Attachment],peer_origin:Option<&PeerTurnOrigin>,emit:&mut dyn FnMut(Value)){
         if peer_origin.is_some_and(|origin| origin.validate().is_err()) {
-            emit(done("Invalid host peer provenance"));
+            emit(not_sent("Invalid host peer provenance"));
             return;
         }
         let text = match doxa_vendors::credentials::redact(text) {
             Ok(text) => text,
             Err(_) => {
                 self.shared.fail("Claude credential scrub failed; prompt withheld");
-                emit(done("Claude credential scrub failed; prompt withheld"));
+                emit(not_sent("Claude credential scrub failed; prompt withheld"));
                 return;
             }
         };
@@ -594,18 +639,18 @@ impl ClaudeHost {
         {
             let _guard = self.admission.lock().unwrap();
             if self.shared.closing.load(Ordering::Acquire) {
-                emit(done("Claude session is closing"));
+                emit(not_sent("Claude session is closing"));
                 return;
             }
             if self.shared.failed.load(Ordering::Acquire) {
                 let reason = self.shared.failure_reason().unwrap_or("Claude host failed; recovery requires a verified session restart");
-                emit(done(&format!("Claude session unavailable: {reason}")));
+                emit(not_sent(&format!("Claude session unavailable: {reason}")));
                 return;
             }
             // The broker holds this prompt until a turn Claude started itself ends.
             if self.shared.active.swap(true, Ordering::AcqRel)
                 && !self.shared.provider_turn.load(Ordering::Acquire) {
-                emit(done("Claude turn already running"));
+                emit(not_sent("Claude turn already running"));
                 return;
             }
             self.shared.cancelled.store(false, Ordering::Release);
@@ -614,7 +659,7 @@ impl ClaudeHost {
             && (text.trim() != "/compact" || !self.shared.review(true))
         {
             self.shared.active.store(false, Ordering::Release);
-            emit(done(
+            emit(not_sent(
                 "LORE review failed or is disabled; compaction refused",
             ));
             return;
@@ -625,7 +670,7 @@ impl ClaudeHost {
                 || self.shared.closing.load(Ordering::Acquire)
             {
                 self.shared.active.store(false, Ordering::Release);
-                emit(done("Claude turn interrupted"));
+                emit(not_sent("Claude turn interrupted"));
                 return;
             }
             if self
@@ -634,13 +679,13 @@ impl ClaudeHost {
                 .is_err()
             {
                 self.shared.active.store(false, Ordering::Release);
-                emit(done("Claude CLI closed"));
+                emit(not_sent("Claude CLI closed"));
                 return;
             }
         }
         match answer.recv_timeout(RPC_TIMEOUT) {
             Ok(Ok(_)) => {}
-            Ok(Err(reason)) => { emit(done(&reason)); return; }
+            Ok(Err(reason)) => { emit(not_sent(&reason)); return; }
             Err(_) => { emit(done("Claude prompt admission timed out or closed")); return; }
         }
         while let Ok(event) = rx.recv() {
@@ -698,6 +743,9 @@ impl Host for ClaudeHost {
     }
     fn billing_snapshot(&self) -> Option<Value> {
         self.shared.billing.lock().unwrap().clone()
+    }
+    fn opening_cost(&self) -> Option<(String, f64)> {
+        self.opening_cost.clone()
     }
     fn public_prompt(&self, text: &str) -> Result<String, String> {
         self.shared.scrub(text)
@@ -896,8 +944,15 @@ fn retry_under_auto(request: &Value) -> bool {
 fn send_event(sink: &Option<SyncSender<Value>>, value: Value) -> bool {
     sink.as_ref().is_some_and(|s| s.try_send(value).is_ok())
 }
+/// The turn ended without Claude's own result, so its cost is unknown.
 fn done(reason: &str) -> Value {
     json!({"type":"turn_done","data":{"error":reason,"is_error":true}})
+}
+/// The prompt never reached Claude and cost nothing.
+fn not_sent(reason: &str) -> Value {
+    let mut event = done(reason);
+    event["data"]["cost_usd"] = json!(0.0);
+    event
 }
 fn provider_error(frame: &Value, shared: &Shared) -> Option<String> {
     // Claude Code can mark a failed answer with `error` alone. Its text is the
@@ -1315,6 +1370,8 @@ struct ClaudeLaunch {
     cwd: PathBuf,
     config_dir: PathBuf,
     plugins: Vec<PathBuf>,
+    /// Whether the CLI opened an earlier conversation.
+    resumed: bool,
 }
 fn prepare_claude_resume(cli: &mut Cli, shared: &Shared, launch: &ClaudeLaunch,
     text: &str) -> Result<crate::recovery_context::Plan,String> {
@@ -1393,12 +1450,24 @@ fn save_all(durable: &mut DurableTurn, shared: &Shared) {
     *durable = DurableTurn::default();
     shared.checkpoint_finished();
 }
-/// Claude reports what its process has spent so far, not what one turn cost.
-/// The sum starts over when DOXA opens the session again: DOXA kills the CLI,
-/// and only a CLI that ends by itself keeps its sum for the next one.
+/// What the sum of a reopened session starts from. Claude saves it when it ends
+/// by itself or on SIGTERM, not when it is killed, so only the CLI knows.
+/// Without an answer the cost of the next turn is unknown, and a spending limit
+/// counts from the sum it charged last.
+fn starting_cost(cli: &mut Cli, shared: &Shared, cancel: Option<&AtomicBool>) -> Option<f64> {
+    let usage = startup_control(cli, json!({"subtype":"get_usage"}), shared, Instant::now() + Duration::from_secs(5), cancel).ok()?;
+    let total = reported_cost(&usage["session"]["total_cost_usd"])?;
+    cli.settle_set_aside(total);
+    Some(total)
+}
+fn reported_cost(total: &Value) -> Option<f64> {
+    total.as_f64().filter(|total| total.is_finite() && *total >= 0.0)
+}
+/// Claude reports what its session has cost so far, not what one turn cost.
 #[derive(Default)]
 struct CostMeter {
-    total: f64,
+    /// None until Claude reports it, when a reopened session did not say.
+    total: Option<f64>,
     /// All turns since DOXA opened the session.
     session: f64,
     /// Turns Claude started itself since the last prompted turn.
@@ -1406,26 +1475,31 @@ struct CostMeter {
 }
 impl CostMeter {
     fn turn(&mut self, total: &Value) -> Option<f64> {
-        let total = total.as_f64().filter(|total| total.is_finite() && *total >= 0.0)?;
-        let cost = if total < self.total { total } else { total - self.total };
-        self.total = total;
+        let total = reported_cost(total)?;
+        let before = self.total.replace(total)?;
+        let cost = if total < before { total } else { total - before };
         self.session += cost;
         Some(cost)
     }
 }
-fn broker(cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch: Option<ClaudeLaunch>) {
+/// What Claude sent before a prompt must not count as its answer: a turn it
+/// runs itself, frames that still wait, and the end of the last turn.
+fn busy(cli: &Cli, shared: &Shared, terminal_context: &Option<(String, Value, Instant)>) -> bool {
+    shared.provider_turn.load(Ordering::Acquire) || cli.has_set_aside() || terminal_context.is_some()
+}
+fn broker(cli: Cli, commands: Receiver<Command>, shared: Arc<Shared>, launch: Option<ClaudeLaunch>, spent: Option<f64>) {
     let mut tasks = TaskBook::default();
     let mut durable = DurableTurn::default();
-    run_broker(cli, commands, &shared, launch, &mut tasks, &mut durable);
+    let costs = CostMeter { total: spent, ..CostMeter::default() };
+    run_broker(cli, commands, &shared, launch, &mut tasks, &mut durable, costs);
     save_all(&mut durable, &shared);
     // The CLI has exited and its tasks with it.
     shared.provider_turn.store(false, Ordering::Release);
     if tasks.clear() != Change::None { shared.publish_tasks(&tasks); }
 }
-fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, launch: Option<ClaudeLaunch>, tasks: &mut TaskBook, durable: &mut DurableTurn) {
+fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, launch: Option<ClaudeLaunch>, tasks: &mut TaskBook, durable: &mut DurableTurn, mut costs: CostMeter) {
     let mut streams: Vec<StreamOutput> = Vec::new();
     let mut reasoning_progress = ReasoningProgress::default();
-    let mut costs = CostMeter::default();
     let mut operations: HashMap<String, Operation> = HashMap::new();
     let mut inputs: HashMap<String, PendingInput> = HashMap::new();
     let mut mcp_in_flight = HashSet::new();
@@ -1439,21 +1513,24 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
     let mut compact_permit = false;
     let mut terminal_context: Option<(String, Value, Instant)> = None;
     let (async_tx, async_rx) = mpsc::channel::<(String, Value)>();
-    // A CLI that has not been prompted yet cannot start a turn on its own.
-    let mut prompted = false;
+    // A new CLI that has not been prompted yet cannot start a turn on its own.
+    let mut prompted = launch.as_ref().is_some_and(|launch| launch.resumed);
     let mut turn_announced = false;
     let mut held: Option<Command> = None;
     let mut task_change = Change::None;
     let mut tasks_published: Option<Instant> = None;
+    let mut halt_saved = false;
     loop {
-        cli.set_detached_work(tasks.any_running());
-        while let Some(command) = held.take_if(|_| !shared.provider_turn.load(Ordering::Acquire))
+        // At once: DOXA could be killed before the turn ends.
+        if !halt_saved && shared.failed.load(Ordering::Acquire) { halt_saved = true; shared.save_halt(); }
+        cli.set_working(tasks.any_running() || events.is_some() || shared.provider_turn.load(Ordering::Acquire));
+        while let Some(command) = held.take_if(|_| !busy(&cli, shared, &terminal_context))
             .or_else(|| commands.try_recv().ok()) {
             match command {
                 // Claude would merge a prompt into the turn it is running and
                 // answer both with one result, so wait for that turn to end.
                 Command::Prompt(text, images, peer_origin, sink, reply)
-                    if shared.provider_turn.load(Ordering::Acquire) => {
+                    if busy(&cli, shared, &terminal_context) => {
                     let _ = reply.send(Ok(json!({})));
                     held = Some(Command::Prompt(text, images, peer_origin, sink, reply));
                 }
@@ -1467,6 +1544,29 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                 }
                 Command::Prompt(text, images, peer_origin, sink, reply) => {
                     shared.active.store(true, Ordering::Release);
+                    let ready = !shared.cancelled.load(Ordering::Acquire);
+                    if ready && text.trim() != "/compact" && shared.resume_preflight.load(Ordering::Acquire) {
+                        let plan = launch.as_ref().ok_or_else(|| "Claude continuation launch identity unavailable".to_owned())
+                            .and_then(|launch| prepare_claude_resume(&mut cli, shared, launch, &text));
+                        match plan {
+                            Ok(plan) => {
+                                // The text was handed to a new Claude session.
+                                if plan.context.is_some() { costs.total = Some(0.0); }
+                                let _ = sink.send(plan.event());
+                            }
+                            Err(reason) => {
+                                shared.active.store(false, Ordering::Release);
+                                let _ = reply.send(Err(reason.clone()));
+                                let _ = sink.send(not_sent(&reason));
+                                continue;
+                            }
+                        }
+                        if cli.has_set_aside() {
+                            let _ = reply.send(Ok(json!({})));
+                            held = Some(Command::Prompt(text, images, peer_origin, sink, reply));
+                            continue;
+                        }
+                    }
                     streams.clear();
                     reasoning_progress = ReasoningProgress::default();
                     save_between_turns(durable, shared);
@@ -1476,28 +1576,25 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                     observed_model = None;
                     model_consistent = true;
                     compact_permit = text.trim() == "/compact";
-                    let ready = !shared.cancelled.load(Ordering::Acquire);
                     let admitted = (|| {
                         if !ready {
                             return Err("Claude prompt cancelled before admission".into());
                         }
-                        if !compact_permit && shared.resume_preflight.load(Ordering::Acquire) {
-                            let launch = launch.as_ref().ok_or("Claude continuation launch identity unavailable")?;
-                            let plan = prepare_claude_resume(&mut cli,&shared,launch,&text)?;
-                            send_event(&events,plan.event());
-                        }
                         let record = json!({"type":"user","message":{"role":"user","content":text},"cwd":shared.cwd,"sessionId":shared.session,"timestamp":crate::iso_now()});
+                        // First, so that a saved prompt always belongs to a
+                        // turn that is marked as running.
+                        shared.checkpoint(true)?;
                         if let Some(origin) = &peer_origin { shared.persist_peer(record, origin)?; }
                         else { shared.persist(record)?; }
-                        shared.checkpoint(true)?;
                         let public_prompt = shared.scrub(&text)?;
                         cli.prompt_with_images(&text, &images, &shared.provider_session.lock().unwrap())
                             .map_err(|_| "Claude prompt write failed".to_owned())?;
                         Ok::<_, String>(public_prompt)
                     })();
                     if let Err(reason) = admitted {
+                        shared.checkpoint_finished();
                         let _ = reply.send(Err(reason.clone()));
-                        send_event(&events, done(&reason));
+                        send_event(&events, not_sent(&reason));
                         events = None;
                         shared.active.store(false, Ordering::Release);
                     } else {
@@ -1531,9 +1628,9 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                                 || selection.1.is_some() && selection.1 != effective.1 {
                                 return Err("Claude isolation restart changed model or effort".into());
                             }
+                            costs.total = if resume { starting_cost(&mut fresh, shared, None) } else { Some(0.0) };
                             cli = fresh;
-                            costs.total = 0.0;
-                            prompted = false;
+                            prompted = resume;
                             task_change = task_change.max(tasks.clear());
                             Ok(json!({"reset":true}))
                         })();
@@ -2205,6 +2302,9 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                     && usage["cache_read_input_tokens"].as_u64().is_some() && usage["cache_creation_input_tokens"].as_u64().is_some());
                 data["usage_scope"] = json!("turn");
                 if cost.is_some() { data["session_cost_usd"] = json!(costs.session); }
+                if let Some(total) = reported_cost(&frame["total_cost_usd"]) {
+                    data["provider_total"] = json!({"session":*shared.provider_session.lock().unwrap(),"usd":total});
+                }
                 if prompted_turn {
                     // A spend limit sees only the turns it admitted itself.
                     data["background_cost_usd"] = json!(std::mem::take(&mut costs.background));
@@ -2537,13 +2637,14 @@ for line in sys.stdin:
         let (tx, rx) = mpsc::channel();
         let worker_shared = shared.clone();
         let launch = restartable.then(|| ClaudeLaunch { executable:path.clone(), cwd:dir.path().to_owned(),
-            config_dir:dir.path().to_owned(), plugins:Vec::new() });
-        let worker = thread::spawn(move || broker(cli, rx, worker_shared, launch));
+            config_dir:dir.path().to_owned(), plugins:Vec::new(), resumed:false });
+        let worker = thread::spawn(move || broker(cli, rx, worker_shared, launch, Some(0.0)));
         let host = Arc::new(ClaudeHost {
             commands: tx,
             worker: Mutex::new(Some(worker)),
             shared,
             admission: Mutex::new(()),
+            opening_cost: None,
         });
         (dir, host)
     }
@@ -2805,6 +2906,21 @@ for line in sys.stdin:
         }
     }
     #[test]
+    fn only_a_session_stopped_during_a_turn_stays_closed() {
+        let body = format!("if row['type']=='user': emit({{'type':'result','session_id':'{SESSION}','is_error':False}})\n");
+        let (_dir, host) = fixture(&body);
+        host.prompt("task", &mut |_| {});
+        host.shared.fail("Claude control timed out; effective state is unknown");
+        host.shutdown();
+        assert_resumable(&host);
+        assert!(host.shared.store.read_thread().unwrap().unwrap()["halted"].is_null());
+
+        let running = json!({"turn_incomplete":true});
+        host.shared.store.write_thread(running.as_object().unwrap().clone(), str::to_owned).unwrap();
+        assert!(!host.shared.checkpoint_finished());
+        assert_eq!(host.shared.store.read_thread().unwrap().unwrap()["halted"], "Claude control timed out; effective state is unknown");
+    }
+    #[test]
     fn terminal_checkpoint_failure_is_reported_on_the_completed_turn_and_followup() {
         let body = format!(r#"if row['type']=='user':
   path=os.path.join(os.path.dirname(__file__),'project','{SESSION}.codex.json')
@@ -2919,7 +3035,7 @@ for line in sys.stdin:
     }
     #[test]
     fn a_turn_costs_what_claude_spent_since_the_last_one() {
-        let mut meter = CostMeter::default();
+        let mut meter = CostMeter { total: Some(0.0), ..CostMeter::default() };
         let close = |cost: Option<f64>, expected: f64| assert!((cost.unwrap() - expected).abs() < 1e-9, "{cost:?}");
         close(meter.turn(&json!(0.25)), 0.25);
         close(meter.turn(&json!(0.4)), 0.15);
@@ -2927,6 +3043,10 @@ for line in sys.stdin:
         close(meter.turn(&json!(0.5)), 0.1);
         // A sum that shrinks belongs to a new process.
         close(meter.turn(&json!(0.1)), 0.1);
+        // A reopened session that did not say what it had cost.
+        let mut meter = CostMeter::default();
+        assert!(meter.turn(&json!(1.2)).is_none());
+        close(meter.turn(&json!(1.3)), 0.1);
 
         let body = r#"if row['type']=='user':
   spent=globals().get('spent',0)+.25
@@ -2935,6 +3055,9 @@ for line in sys.stdin:
         let (_dir, host) = fixture(&body);
         let limited = crate::budget_host::BudgetHost::new(host.clone(), 1.0);
         let mut events = Vec::new();
+        // Refused before Claude sees it, so it neither costs nor blocks.
+        limited.prompt("/compact now", &mut |event| events.push(event));
+        assert_eq!(events.pop().unwrap()["data"]["cost_usd"], 0.0);
         for _ in 0..5 { limited.prompt("task", &mut |event| events.push(event)); }
         let done = events.iter().filter(|event| event["type"] == "turn_done").collect::<Vec<_>>();
         assert_eq!(done.len(), 4, "four turns of $0.25 fit into $1: {events:?}");

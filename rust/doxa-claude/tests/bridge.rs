@@ -120,3 +120,33 @@ fn canonical_uuid_only() {
         assert!(!doxa_claude::cli::canonical_session_id(invalid));
     }
 }
+
+/// A start that fails because an update still writes the CLI must not leave its
+/// guard behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_repeated_start_leaves_one_guard() {
+    use std::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("claude");
+    fs::write(&cli, "#!/bin/sh\nread -r _\n").unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let writer = fs::OpenOptions::new().write(true).open(&cli).unwrap();
+    let release = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(45)); drop(writer); });
+    let running = Cli::spawn(CliOptions {
+        executable: &cli, cwd: dir.path(), session_id: SESSION, resume: false,
+        model: None, effort: None, permission_mode: "manual", config_dir: dir.path(), plugins: &[],
+    }).unwrap();
+    release.join().unwrap();
+    let guards = || fs::read_dir("/proc").unwrap().flatten()
+        .filter(|entry| fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd == dir.path().canonicalize().unwrap()))
+        .filter(|entry| fs::read(entry.path().join("cmdline")).is_ok_and(|line| String::from_utf8_lossy(&line).contains("read -r _; kill -TERM 0")))
+        .count();
+    let wait_for = |count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while guards() != count { assert!(Instant::now() < deadline, "{} guards instead of {count}", guards()); std::thread::sleep(Duration::from_millis(20)); }
+    };
+    wait_for(1);
+    drop(running);
+    wait_for(0);
+}

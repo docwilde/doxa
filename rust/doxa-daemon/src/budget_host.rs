@@ -40,6 +40,9 @@ struct BudgetState {
     unknown: bool,
     input_total: u64,
     output_total: u64,
+    /// The provider's own sum for a conversation, up to the last charged turn.
+    /// It tells what a turn that was cut off had cost by then.
+    provider_total: Option<(String, f64)>,
 }
 
 impl BudgetHost {
@@ -67,7 +70,7 @@ impl Journal {
         }
         let mut temp = tempfile::Builder::new().prefix(".budget-").tempfile_in(parent)?;
         temp.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
-        temp.write_all(&serde_json::to_vec(&json!({"version":1,"identity":self.identity,"spent":state.spent,"unknown":state.unknown,"input_total":state.input_total,"output_total":state.output_total}))?)?;
+        temp.write_all(&serde_json::to_vec(&json!({"version":1,"identity":self.identity,"spent":state.spent,"unknown":state.unknown,"input_total":state.input_total,"output_total":state.output_total,"provider_total":state.provider_total}))?)?;
         temp.as_file().sync_all()?;
         temp.persist(&self.path).map_err(|error| error.error)?;
         dir.sync_all()
@@ -103,13 +106,39 @@ impl BudgetHost {
             state.input_total = value["input_total"].as_u64().ok_or_else(|| io::Error::other("invalid input accounting"))?;
             state.output_total = value["output_total"].as_u64().ok_or_else(|| io::Error::other("invalid output accounting"))?;
             state.unknown = value["unknown"].as_bool().ok_or_else(|| io::Error::other("invalid durable spend status"))?;
-        } else if journal.path.try_exists()? { return Err(io::Error::other("budget journal already exists; explicit resume required")); }
+            state.provider_total = serde_json::from_value(value["provider_total"].clone()).map_err(|_| io::Error::other("invalid provider accounting"))?;
+            // Charge what finished after the last counted turn. An answer that
+            // was cut off is missing from it, so an unknown cost stays unknown.
+            if let Some((session, total)) = self.inner.opening_cost() {
+                if let Some((counted, charged)) = &state.provider_total {
+                    // DOXA can hand a conversation over to a new one, whose sum
+                    // starts at zero.
+                    state.spent += (total - if *counted == session { *charged } else { 0.0 }).max(0.0);
+                }
+                state.provider_total = Some((session, total));
+            }
+        } else {
+            if journal.path.try_exists()? { return Err(io::Error::other("budget journal already exists; explicit resume required")); }
+            state.provider_total = self.inner.opening_cost();
+        }
         journal.write(&state)?;
         self.state = Mutex::new(state); self.journal = Some(journal); Ok(self)
     }
 }
 
 impl BudgetHost {
+    /// The user goes on although the cost of a turn is missing from the sum.
+    /// Nothing else clears that state, and the limit itself stays.
+    fn accept_unknown_spend(&self) -> Result<Value, String> {
+        let mut state = self.state.try_lock().map_err(|_| "Wait until the current turn has ended")?;
+        if !state.unknown { return Err("No cost is missing in this session".into()); }
+        state.unknown = false;
+        if self.journal.as_ref().is_some_and(|journal| journal.write(&state).is_err()) {
+            state.unknown = true;
+            return Err("The spending record could not be saved".into());
+        }
+        Ok(json!({"spent_usd":state.spent,"ceiling_usd":self.ceiling}))
+    }
     fn prompt_impl(&self, text: &str, peer_origin: Option<&PeerTurnOrigin>, emit: &mut dyn FnMut(Value)) {
         self.prompt_impl_images(text,peer_origin,&[],emit);
     }
@@ -123,9 +152,9 @@ impl BudgetHost {
         let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
         if state.unknown || state.spent >= self.ceiling {
             let message = if state.unknown {
-                "Session spend is unknown; further turns are withheld until cost accounting is available"
+                format!("A turn was cut off and its cost is unknown, so the spending limit holds back further turns. Counted so far: ${:.4} of ${:.2}. Enter /usage accept to go on without counting the missing part", state.spent, self.ceiling)
             } else {
-                "Session spend ceiling reached; further turns are withheld"
+                "Session spend ceiling reached; further turns are withheld".into()
             };
             emit(json!({"type":"turn_refused","data":{
                 "reason":"budget","message":message,"spent_usd":if state.unknown { None } else { Some(state.spent) },
@@ -148,7 +177,7 @@ impl BudgetHost {
             }
         }
         if let Some(journal) = &self.journal {
-            let pending = BudgetState { spent: state.spent, unknown: true, input_total: state.input_total, output_total: state.output_total };
+            let pending = BudgetState { spent: state.spent, unknown: true, input_total: state.input_total, output_total: state.output_total, provider_total: state.provider_total.clone() };
             if journal.write(&pending).is_err() {
                 state.unknown = true;
                 emit(json!({"type":"turn_refused","data":{"reason":"budget","message":"Budget admission could not be persisted; prompt withheld"}}));
@@ -162,10 +191,16 @@ impl BudgetHost {
         self.inner.prompt_with_images(text, images, peer_origin, &mut |mut event| {
             if event["type"] == "turn_done" {
                 terminal_seen = true;
+                let total = &event["data"]["provider_total"];
+                let mut since_counted = None;
+                if let (Some(session), Some(usd)) = (total["session"].as_str(), total["usd"].as_f64()) {
+                    let counted = state.provider_total.replace((session.to_owned(), usd));
+                    since_counted = counted.filter(|(counted, charged)| counted == session && usd >= *charged).map(|(_, charged)| usd - charged);
+                }
                 let cost = match self.pricing {
                     // Claude can start turns itself, which no limit admitted.
-                    None => event["data"]["cost_usd"].as_f64()
-                        .map(|cost| cost + event["data"]["background_cost_usd"].as_f64().unwrap_or(0.0)),
+                    None => since_counted.or_else(|| event["data"]["cost_usd"].as_f64()
+                        .map(|cost| cost + event["data"]["background_cost_usd"].as_f64().unwrap_or(0.0))),
                     Some(price) => {
                         let data = &event["data"];
                         let model_ok = data["model"].as_str()
@@ -244,6 +279,7 @@ impl Host for BudgetHost {
         self.prompt_impl(text, None, emit);
     }
     fn call(&self, method: &str, params: &Value) -> Result<Value, String> {
+        if method == "accept_unknown_spend" { return self.accept_unknown_spend(); }
         if self.pricing.is_some() && method == "set_model" {
             return Err("model changes are unavailable under a priced session budget".into());
         }
@@ -456,6 +492,29 @@ mod tests {
         assert!(BudgetHost::new_priced(
             Arc::new(VendorCostHost(json!({}))), 100.0, "codex", "gpt-6-astra"
         ).unwrap().durable(path, json!({"session":"priced"}), true).is_err());
+    }
+    /// Reports only the sum of its session, like a reopened Claude that did
+    /// not answer when it was asked for that sum.
+    struct TotalHost { opening: Option<f64>, total: f64 }
+    impl Host for TotalHost {
+        fn prompt(&self, _: &str, emit: &mut dyn FnMut(Value)) {
+            emit(json!({"type":"turn_done","data":{"cost_usd":null,"provider_total":{"session":"s","usd":self.total}}}));
+        }
+        fn call(&self, _: &str, _: &Value) -> Result<Value, String> { Ok(json!({})) }
+        fn opening_cost(&self) -> Option<(String, f64)> { self.opening.map(|cost| ("s".into(), cost)) }
+    }
+    #[test]
+    fn a_reopened_session_without_a_starting_sum_is_charged_from_the_last_counted_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let open = |opening, total, resume| BudgetHost::new(Arc::new(TotalHost { opening, total }), 2.0)
+            .durable(dir.path().join("budget.json"), json!({"session":"s"}), resume).unwrap();
+        for (host, spent) in [(open(Some(0.0), 1.0, false), 1.0), (open(None, 1.2, true), 1.2)] {
+            host.prompt("hello", &mut |_| {});
+            let state = host.state.lock().unwrap();
+            assert!((state.spent - spent).abs() < 1e-9 && !state.unknown, "{} instead of {spent}", state.spent);
+        }
     }
     #[test]
     fn interrupted_budget_marker_and_missing_journal_fail_closed() {

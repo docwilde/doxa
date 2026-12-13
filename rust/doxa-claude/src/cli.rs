@@ -2,17 +2,91 @@
 use crate::Error;
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    os::{fd::AsRawFd, unix::process::CommandExt},
+    collections::VecDeque,
+    ffi::CString,
+    fs::OpenOptions,
+    io::{BufRead, BufReader, PipeWriter, Read, Write},
+    os::{fd::{AsRawFd, RawFd}, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{atomic::{AtomicI32, Ordering}, mpsc::{self, Receiver}},
     thread,
     time::{Duration, Instant},
 };
 pub const MAX_CLI_FRAME: usize = 8 * 1024 * 1024;
 /// Claude Code 2.1.346 needs about 0.8 s to stop its background commands.
-const DETACHED_WORK_GRACE: Duration = Duration::from_secs(3);
+const WORK_GRACE: Duration = Duration::from_secs(3);
+/// Stops a CLI that DOXA can no longer supervise. Claude Code finishes its turn
+/// when its host is gone, running commands nobody can approve.
+///
+/// The script runs in the CLI's process group and waits on a pipe only DOXA
+/// holds open. SIGTERM lets Claude stop its commands and save what it spent. The
+/// group ID stays reserved while the script runs, so no other process is hit.
+const GUARD: &std::ffi::CStr = c"read -r _; kill -TERM 0; n=0; while [ $n -lt 30 ] && kill -0 $PPID 2>/dev/null; do sleep 0.1; n=$((n+1)); done; kill -KILL 0";
+/// A lock the guards keep until their CLI is gone. A new daemon that gets it
+/// knows that no process of the session is left.
+static SESSION_LOCK: AtomicI32 = AtomicI32::new(-1);
+/// The descriptor must stay open as long as this process starts CLIs.
+pub fn hold_session_lock(fd: RawFd) { SESSION_LOCK.store(fd, Ordering::Release); }
+/// Start the guard together with the CLI. It ends with the CLI's group, or when
+/// the returned end of the pipe closes. The number is that of the other end.
+fn guard(command: &mut Command) -> Result<(RawFd, PipeWriter), Error> {
+    let (ended, alive) = std::io::pipe()?;
+    let waits_on = ended.as_raw_fd();
+    let null = OpenOptions::new().read(true).write(true).open("/dev/null")?;
+    let path = CString::new(format!("PATH={}", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())))
+        .map_err(|_| Error::Protocol)?;
+    let lock = SESSION_LOCK.load(Ordering::Acquire);
+    // SAFETY: this runs in the forked child before exec, where only
+    // async-signal-safe calls are allowed. It allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            // Closes when the shell has started. No CLI starts without a guard.
+            let mut started = [0; 2];
+            if libc::pipe(started.as_mut_ptr()) != 0 { return Err(std::io::Error::last_os_error()); }
+            for fd in started { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC); }
+            let pid = libc::fork();
+            if pid < 0 { return Err(std::io::Error::last_os_error()); }
+            if pid > 0 {
+                libc::close(started[1]);
+                let mut failed = 0u8;
+                let count = loop {
+                    let count = libc::read(started[0], (&mut failed as *mut u8).cast(), 1);
+                    if count >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted { break count; }
+                };
+                libc::close(started[0]);
+                return if count == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(libc::ECHILD)) };
+            }
+            let shell = c"/bin/sh".as_ptr();
+            let args = [shell, c"-c".as_ptr(), GUARD.as_ptr(), std::ptr::null()];
+            let env = [path.as_ptr(), std::ptr::null()];
+            // Ignored signals stay ignored in the shell and its `sleep`.
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] { libc::signal(signal, libc::SIG_IGN); }
+            // Everything else closes on exec, the CLI's own pipes included.
+            let ready = libc::dup2(ended.as_raw_fd(), 0) == 0
+                && libc::dup2(null.as_raw_fd(), 1) == 1 && libc::dup2(null.as_raw_fd(), 2) == 2
+                // The lock stays open in the shell under its own number.
+                && (lock < 0 || libc::fcntl(lock, libc::F_SETFD, 0) == 0);
+            if ready { libc::execve(shell, args.as_ptr(), env.as_ptr()); }
+            libc::write(started[1], [1u8].as_ptr().cast(), 1);
+            libc::_exit(127)
+        });
+    }
+    Ok((waits_on, alive))
+}
+/// Give the next start of the same command its own pipe. Dropping the old end
+/// lets go the guard of a start that failed.
+fn renew_guard(waits_on: RawFd, alive: &mut PipeWriter) -> Result<(), Error> {
+    let (ended, fresh) = std::io::pipe()?;
+    // SAFETY: the command owns `waits_on` and keeps it open.
+    while unsafe { libc::dup2(ended.as_raw_fd(), waits_on) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted { return Err(error.into()); }
+    }
+    if unsafe { libc::fcntl(waits_on, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 { return Err(std::io::Error::last_os_error().into()); }
+    *alive = fresh;
+    Ok(())
+}
 pub struct CliOptions<'a> {
     pub executable: &'a Path,
     pub cwd: &'a Path,
@@ -38,9 +112,12 @@ pub struct Cli {
     child: Child,
     stdin: ChildStdin,
     frames: Receiver<Result<Value, Error>>,
+    set_aside: VecDeque<Value>,
     next: u64,
     terminated: bool,
-    detached_work: bool,
+    working: bool,
+    /// Closes when DOXA ends, however it ends.
+    _alive: PipeWriter,
 }
 impl Cli {
     pub fn spawn(o: CliOptions<'_>) -> Result<Self, Error> {
@@ -106,6 +183,7 @@ impl Cli {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        let (waits_on, mut alive) = guard(&mut command)?;
         // A CLI update may briefly leave the executable open for writing.
         // Retry only Linux's transient text-file-busy error, with a small
         // fixed bound; all other spawn failures remain immediate.
@@ -115,6 +193,7 @@ impl Cli {
                 Ok(child) => break child,
                 Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && busy_retries < 3 => {
                     busy_retries += 1;
+                    renew_guard(waits_on, &mut alive)?;
                     thread::sleep(Duration::from_millis(30));
                 }
                 Err(error) => return Err(error.into()),
@@ -171,9 +250,11 @@ impl Cli {
             child,
             stdin,
             frames: rx,
+            set_aside: VecDeque::new(),
             next: 1,
             terminated: false,
-            detached_work: false,
+            working: false,
+            _alive: alive,
         })
     }
     pub fn send(&mut self, value: Value) -> Result<(), Error> {
@@ -244,21 +325,34 @@ impl Cli {
         let mut content=vec![json!({"type":"text","text":text})];content.extend(images.iter().map(doxa_input::Attachment::claude_block));
         self.send(json!({"type":"user","session_id":session,"message":{"role":"user","content":content},"parent_tool_use_id":null}))
     }
+    /// Keep frames that arrived while the caller waited for a reply. `recv`
+    /// returns them first, in their order.
+    pub fn set_aside(&mut self, frames: Vec<Value>) {
+        for frame in frames.into_iter().rev() { self.set_aside.push_front(frame); }
+    }
+    /// The results that still wait report a sum from before `total` was asked.
+    pub fn settle_set_aside(&mut self, total: f64) {
+        for frame in self.set_aside.iter_mut().filter(|frame| frame["type"] == "result") { frame["total_cost_usd"] = json!(total); }
+    }
+    /// Whether frames from before the last reply still wait for `recv`.
+    pub fn has_set_aside(&self) -> bool { !self.set_aside.is_empty() }
     pub fn recv(&mut self, timeout: Duration) -> Result<Value, Error> {
+        if let Some(frame) = self.set_aside.pop_front() { return Ok(frame); }
         self.frames.recv_timeout(timeout).map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => Error::Timeout,
             mpsc::RecvTimeoutError::Disconnected => Error::Closed,
         })?
     }
-    /// Whether the CLI runs background commands. Each has a process session of
-    /// its own, so killing the CLI's group would leave it running unattended.
-    pub fn set_detached_work(&mut self, running: bool) { self.detached_work = running; }
-    /// Let the CLI stop its background commands. It does so on SIGTERM; closing
-    /// its input instead makes it wait for them to finish.
-    fn stop_detached_work(&self) {
+    /// Whether the CLI runs a turn or background commands. Each command has a
+    /// process session of its own, so killing the CLI's group would leave it
+    /// running unattended, and the cost of the turn would be lost.
+    pub fn set_working(&mut self, working: bool) { self.working = working; }
+    /// Let the CLI stop its commands and save its cost. It does so on SIGTERM;
+    /// closing its input instead makes it wait for the commands to finish.
+    fn stop_work(&self) {
         let pid = self.child.id();
         unsafe { libc::kill(-(pid as i32), libc::SIGTERM); }
-        let deadline = Instant::now() + DETACHED_WORK_GRACE;
+        let deadline = Instant::now() + WORK_GRACE;
         while Instant::now() < deadline {
             // Look without reaping: the process ID must stay ours for the kill.
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -271,7 +365,7 @@ impl Cli {
     pub fn terminate(&mut self) {
         if !self.terminated {
             self.terminated = true;
-            if self.detached_work { self.stop_detached_work(); }
+            if self.working { self.stop_work(); }
             unsafe {
                 libc::kill(-(self.child.id() as i32), libc::SIGKILL);
             }

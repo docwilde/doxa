@@ -1411,6 +1411,13 @@ after the daemon process has started: a Codex conversation whose thread
 record the engine cannot find where it looks for it (beside the transcript
 of the directory the tab is being reopened in).
 
+A Claude session also reopens when its daemon was killed during a turn.
+Claude Code and its commands are stopped within about three seconds of the
+daemon's end, so nothing runs unattended. The reopened tab marks the turn as
+cut off. The end of its answer may be missing there, while Claude still knows
+what its own log has. A session that DOXA itself stopped during a turn, for example
+because LORE could not scrub the answer, stays closed.
+
 `/attach [prefix]` reattaches a live detached session in a new tab; bare,
 it attaches the one detached session in scope, or opens a picker when
 there are several.
@@ -1421,7 +1428,8 @@ kill command for either.
 
 **Peers.** Independently launched sessions on the same repo discover each
 other through a same-user runtime registry (`0700`, per-session presence
-file, heartbeat, dead entries reaped by any reader). `/peers` lists them;
+file, heartbeat; dead entries are ignored, and removed when their session
+reopens). `/peers` lists them;
 `/msg <session_prefix> <text>` delivers one line-JSON message over the
 target's own `0600` socket. Every received field is scrubbed before
 display and reaches the model only behind an untrusted-peer preamble.
@@ -1746,6 +1754,11 @@ Two things it does not do, both on purpose:
   with your next prompt.
 - **It cannot be enforced on a model nobody has priced.** See below.
 
+When DOXA or the Claude CLI is killed during a turn, nobody reports what the
+answer in progress cost. DOXA charges everything that had finished and holds
+back further turns, because the sum is no longer complete. `/usage accept` lets
+the session go on without counting the missing part. The ceiling stays as it is.
+
 #### On an engine that reports no dollars
 
 `codex`, `deepseek` and `glm` report token counts and nothing else —
@@ -1840,7 +1853,7 @@ commands this session carries, and is omitted entirely when there are none
 | `/branch [name]` | List local branches (current base marked), or switch this session's base |
 | `/mode [name]` | Permission mode; bare lists all six with what each does |
 | `/effort [low\|medium\|high\|xhigh\|max]` | Effort level for new sessions only (connect-time); prompt-only, with no palette entry |
-| `/usage` | Session tokens, turns, cost, subscription headroom |
+| `/usage [accept]` | Session tokens, turns, cost, subscription headroom; `accept` goes on after a turn of [unknown cost](#spend-ceilings) |
 | `/context` | What is occupying the context window right now, by component |
 | `/clear` | Fresh session in this tab: finalize, rotate transcript, reset |
 | `/sessions [kill <prefix> \| kill-detached]` | Every live session: name, age, attached — and how to kill one |
