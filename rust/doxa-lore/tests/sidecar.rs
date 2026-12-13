@@ -28,11 +28,19 @@ for line in sys.stdin:
     assert req['op'] == 'session_search_v1'
     value = [{'session_id':'saved-1','project':'repo','snippet':'[needle]'}]
     if req['query'] == 'bad': value[0]['project'] = '../escape'
+    if req['query'] == 'codex': value.insert(0, {'session_id':'codex:019b2c4e-7f1a_x','project':'repo','snippet':'[needle]'})
+    if req['query'].startswith('id '): value[0]['session_id'] = req['query'][3:]
     print(json.dumps({'type':'reply','id':req['id'],'ok':True,'value':value}), flush=True)
 "#);
     let mut client = LoreClient::spawn(&path, Duration::from_secs(2)).unwrap();
     assert_eq!(client.session_search("/repo", "needle").unwrap()[0].session_id, "saved-1");
     assert!(matches!(client.session_search("/repo", "bad"), Err(LoreError::InvalidFrame)));
+    // LORE names indexed Codex sessions `codex:<id>`; one such hit must not void the list.
+    let ids: Vec<_> = client.session_search("/repo", "codex").unwrap().into_iter().map(|hit| hit.session_id).collect();
+    assert_eq!(ids, ["codex:019b2c4e-7f1a_x", "saved-1"]);
+    for bad in ["codex:", "codex:../x", "other:abc", "a/b", "a.b", "a:b", &format!("codex:{}", "a".repeat(129))] {
+        assert!(matches!(client.session_search("/repo", &format!("id {bad}")), Err(LoreError::InvalidFrame)), "{bad}");
+    }
     assert!(matches!(client.session_search("/repo", "\n"), Err(LoreError::InvalidFrame)));
     let old = fake(dir.path(), "print('{\"type\":\"hello\",\"proto\":1,\"capabilities\":[\"scrub\",\"snapshot\"]}', flush=True)");
     let mut older = LoreClient::spawn(&old, Duration::from_secs(2)).unwrap();

@@ -1406,6 +1406,21 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn codex_hits_are_skipped_without_dropping_owned_hits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("projects");
+        fs::create_dir_all(root.join("project")).unwrap();
+        for id in ["owned-1", "codex:remote-1"] {
+            fs::write(root.join(format!("project/{id}.jsonl")),
+                b"{\"type\":\"user\",\"message\":{\"content\":\"shared needle\"}}\n").unwrap();
+        }
+        let hits = ["codex:remote-1", "owned-1"].map(|id| SessionSearchHit { session_id: id.into(),
+            project: "project".into(), snippet: "shared needle".into() });
+        let found = indexed_hits_in(&root, hits.into());
+        assert_eq!(found.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["owned-1"]);
+    }
+
+    #[test]
     fn search_reaches_archives_outside_recent_window() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("projects");

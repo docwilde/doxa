@@ -651,6 +651,16 @@ pub struct SessionSearchHit {
     pub snippet: String,
 }
 
+/// LORE's session id grammar (`lore-core` `history::valid_session`): 1–128
+/// ASCII letters, digits, `-` or `_`, optionally behind `codex:`. Anything else
+/// in a search reply is a malformed frame. No `/` or `.` can pass, so an id
+/// cannot name a path outside its project folder.
+fn lore_session_id(id: &str) -> bool {
+    let bare = id.strip_prefix("codex:").unwrap_or(id);
+    !bare.is_empty() && bare.len() <= 128
+        && bare.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 #[derive(Debug)]
 pub enum LoreError {
     Io(io::Error),
@@ -1097,7 +1107,10 @@ impl LoreClient {
         Ok(indexed)
     }
 
-    /// Query LORE's existing session FTS index. This does not grow the index
+    /// Query LORE's existing session FTS index. Hits keep LORE's own session
+    /// ids, so Codex sessions arrive as `codex:<id>`; callers that open a
+    /// transcript must apply their own, narrower id rule (the history picker
+    /// uses `discovery::valid_id` and skips the rest). This does not grow the index
     /// or open transcript files; the caller checks any returned identity
     /// before reading its own bounded transcript view.
     pub fn session_search(&mut self, cwd: &str, query: &str) -> Result<Vec<SessionSearchHit>, LoreError> {
@@ -1109,8 +1122,7 @@ impl LoreClient {
         let value = self.request_value("session_search_v1", json!({"cwd":cwd,"query":query}))?;
         let rows = value.as_array().filter(|rows| rows.len() <= 20).ok_or(LoreError::InvalidFrame)?;
         rows.iter().map(|row| {
-            let id = row["session_id"].as_str().filter(|id| !id.is_empty() && id.len() <= 128
-                && id.bytes().enumerate().all(|(i, b)| b.is_ascii_alphanumeric() || (i > 0 && b == b'-')))
+            let id = row["session_id"].as_str().filter(|id| lore_session_id(id))
                 .ok_or(LoreError::InvalidFrame)?;
             let project = row["project"].as_str().filter(|project| !project.is_empty()
                 && project.len() <= 255 && !project.contains('/') && !project.contains('\\')
