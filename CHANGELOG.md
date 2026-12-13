@@ -5,6 +5,18 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.103 — 2026-12-13
+
+**LORE 0.62.44**
+
+- Return matching tool calls from **`lore_session_search`** as `tool_calls`, beside the messages: the command and its output up to 2,000 characters. Reads of files and pages, secret output and LORE's own queries stay out.
+- Update LORE from 0.62.41 to 0.62.44. It keeps a changed fact beside the old one, adds `LORE_SHORT_ANSWERS` and no longer parses unchanged Codex transcripts on every search.
+
+**Not covered**
+
+- The history picker still finds messages only.
+- A call has its output only once LORE 0.62.44 or later has indexed it. `lore index --force` adds it to older calls.
+
 ## 2.0.0-beta.102 — 2026-12-13
 
 **Sessions after a killed daemon**
