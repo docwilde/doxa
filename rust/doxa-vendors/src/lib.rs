@@ -862,6 +862,9 @@ pub trait ToolGate {
     /// Permission resolution must be visible before another tool is offered
     /// or a provider continuation is sent, even when it emits no text.
     fn flush_events(&mut self) {}
+    /// Record an unoffered tool request without executing anything.
+    /// Returning `Err(())` fails closed (for example if scrubbing fails).
+    fn unavailable_tool(&mut self, _call: &ToolCall) -> Result<(), ()> { Ok(()) }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1235,8 +1238,9 @@ async fn run_turn_at(
             *history = messages;
             return Ok(outcome);
         }
-        if completion.finish_reason.as_deref() != Some("tool_calls")
+        if !matches!(completion.finish_reason.as_deref(), Some("tool_calls" | "stop"))
             || gate.is_none()
+            || definitions.is_empty()
             || outcome.requests > MAX_TOOL_STEPS
         {
             return Err(if outcome.requests > MAX_TOOL_STEPS {
@@ -1254,7 +1258,7 @@ async fn run_turn_at(
         }
         let mut call_ids = std::collections::BTreeSet::new();
         for call in &completion.tool_calls {
-            if !allowed.contains(call.name.as_str()) || !call_ids.insert(call.id.as_str()) {
+            if !call_ids.insert(call.id.as_str()) {
                 return Err(Error::UnexpectedToolCall);
             }
         }
@@ -1281,13 +1285,27 @@ async fn run_turn_at(
             if remaining.is_zero() {
                 return Err(Error::Timeout);
             }
-            let execute = gate.as_deref_mut().expect("checked gate").execute(call);
-            let result = tokio::select! {
-                biased;
-                _ = wait_cancel(&mut cancel) => return Err(Error::Cancelled),
-                result = tokio::time::timeout(remaining, execute) => result.map_err(|_| Error::Timeout)?.map_err(|_| Error::ToolFailed)?,
+            let result = if allowed.contains(call.name.as_str()) {
+                let execute = gate.as_deref_mut().expect("checked gate").execute(call);
+                let result = tokio::select! {
+                    biased;
+                    _ = wait_cancel(&mut cancel) => return Err(Error::Cancelled),
+                    result = tokio::time::timeout(remaining, execute) => result.map_err(|_| Error::Timeout)?.map_err(|_| Error::ToolFailed)?,
+                };
+                gate.as_deref_mut().expect("checked gate").flush_events();
+                result
+            } else {
+                gate.as_deref_mut()
+                    .expect("checked gate")
+                    .unavailable_tool(call)
+                    .map_err(|_| Error::ToolFailed)?;
+                json!({
+                    "is_error": true,
+                    "error": "tool_unavailable",
+                    "message": "Requested tool is unavailable in this session; no action was taken. Use only tools in available_tools.",
+                    "available_tools": allowed.iter().copied().collect::<Vec<_>>(),
+                })
             };
-            gate.as_deref_mut().expect("checked gate").flush_events();
             let content = scrub_json(result, &key).to_string();
             if content.len() > MAX_TOOL_RESULT_BYTES {
                 return Err(Error::ToolResultTooLarge);

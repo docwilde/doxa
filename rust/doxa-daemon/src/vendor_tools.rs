@@ -296,6 +296,21 @@ impl<'a> NativeVendorGate<'a> {
         crate::vendor_mcp::scrub_value(&mut arguments,self.scrub)?;
         Ok(arguments)
     }
+    fn push_audit_entry(audit: &std::sync::Mutex<Value>, entry: Value) -> Option<usize> {
+        let mut audit = audit.lock().ok()?;
+        let index = audit["actions"].as_array().map(Vec::len).unwrap_or(25);
+        if index >= 25 {
+            audit["complete"] = json!(false);
+            return None;
+        }
+        audit["actions"].as_array_mut().unwrap().push(entry);
+        if serde_json::to_vec(&*audit).map_or(true, |bytes| bytes.len() > 8192) {
+            audit["actions"].as_array_mut().unwrap().pop();
+            audit["complete"] = json!(false);
+            return None;
+        }
+        Some(index)
+    }
     fn execute_inner<'b>(&'b mut self, call: &'b ToolCall) -> BoxFuture<'b, Result<Value, ()>> {
         if let Some((bindings, _, service, cancel)) = &self.mcp {
             if let Some(binding) = bindings.iter().find(|binding| binding.provider_name == call.name) {
@@ -451,15 +466,7 @@ impl ToolGate for NativeVendorGate<'_> {
                 .filter(|args|doxa_engines::peer_tools::validated_call(&call.name,args).is_ok())
                 .map(|args|json!({"target":args["target"],"fleet_kind":args["fleet_kind"],"artifact_refs":args["artifact_refs"],"in_reply_to":args["in_reply_to"]}))
         }else{None};
-        let index=if let Ok(mut audit)=audit.lock(){
-            let index=audit["actions"].as_array().map(Vec::len).unwrap_or(25);
-            if index>=25 {audit["complete"]=json!(false);None}else{
-                audit["actions"].as_array_mut().unwrap().push(json!({"operation":operation,"request":selected,"completed":false}));
-                if serde_json::to_vec(&*audit).map_or(true,|bytes|bytes.len()>8192){
-                    audit["actions"].as_array_mut().unwrap().pop();audit["complete"]=json!(false);None
-                }else{Some(index)}
-            }
-        }else{None};
+        let index = Self::push_audit_entry(&audit, json!({"operation":operation,"request":selected,"completed":false}));
         let execution=self.execute_inner(call);
         Box::pin(async move {
             let result=execution.await;
@@ -478,6 +485,29 @@ impl ToolGate for NativeVendorGate<'_> {
             }}
             result
         })
+    }
+    fn unavailable_tool(&mut self, call: &ToolCall) -> Result<(), ()> {
+        let id = (self.scrub)(&call.id)?;
+        let name = (self.scrub)(&call.name)?;
+        let arguments = self.scrub_arguments(call)?;
+        let _ = Self::push_audit_entry(&self.audit, json!({
+            "operation": "other",
+            "request": null,
+            "completed": true,
+            "success": false,
+        }));
+        (self.emit)(json!({"type":"tool_call","data":{"id":id,"name":name,"input":arguments}}));
+        (self.emit)(json!({
+            "type": "tool_result",
+            "data": {
+                "id": id,
+                "name": name,
+                "result_summary": "Tool is unavailable in this session; no action was taken",
+                "is_error": true,
+                "failure_category": "tool_unavailable",
+            }
+        }));
+        Ok(())
     }
 }
 
@@ -568,6 +598,39 @@ mod peer_tests {
         assert!(runtime.block_on(gate.execute(&peer_call("stop",json!({})))).is_err());
         let execution=gate.execute(&call); desk.clear(); assert!(runtime.block_on(execution).is_err());
         assert_eq!(calls.load(Ordering::SeqCst),1);
+    }
+    #[test]
+    fn unavailable_tool_emits_scrubbed_error_and_audit_without_approval_or_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let called = calls.clone();
+        let handler: doxa_runtime::PeerToolHandler = Arc::new(move |_, _| {
+            called.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({}))
+        });
+        let desk = Arc::new(PeerDesk::default());
+        let displayed = RefCell::new(Vec::new());
+        let emit = |event| displayed.borrow_mut().push(event);
+        let scrub = |text: &str| Ok(text.replace("fixture-secret", "[redacted]"));
+        let mut gate = NativeVendorGate::new(
+            dir.path(), false, Some(handler), desk, &scrub, &emit, Arc::new(Mutex::new(Vec::new())),
+        );
+        let audit = gate.audit_handle();
+        let call = peer_call("read_file", json!({"path":"fixture-secret/README.md"}));
+        gate.unavailable_tool(&call).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let events = displayed.borrow();
+        assert!(!events.iter().any(|event| event["type"] == "needs_input"));
+        assert_eq!(events[0]["type"], "tool_call");
+        assert_eq!(events[0]["data"]["name"], "read_file");
+        assert_eq!(events[1]["type"], "tool_result");
+        assert_eq!(events[1]["data"]["is_error"], true);
+        assert_eq!(events[1]["data"]["failure_category"], "tool_unavailable");
+        assert!(!serde_json::to_string(&*events).unwrap().contains("fixture-secret"));
+        let rows = &audit.lock().unwrap()["actions"];
+        assert_eq!(rows[0]["operation"], "other");
+        assert_eq!(rows[0]["completed"], true);
+        assert_eq!(rows[0]["success"], false);
     }
     #[test]
     fn peer_action_waits_for_one_shot_permission_and_scrubs_return_value() {

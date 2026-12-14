@@ -3432,6 +3432,111 @@ echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"receiver
     }
 
     #[test]
+    fn deepseek_unavailable_tool_call_recovers_with_tool_error_without_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let first = format!("data: {}\n\ndata: [DONE]\n\n", json!({
+            "model": "deepseek-flash",
+            "choices": [{
+                "finish_reason": "stop",
+                "delta": {
+                    "reasoning_content": "try reading README",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "read-1",
+                        "function": {"name": "read_file", "arguments": "{\"path\":\"README.md\"}"}
+                    }]
+                }
+            }],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 8}
+        }));
+        let last = format!("data: {}\n\ndata: [DONE]\n\n", json!({
+            "model": "deepseek-flash",
+            "choices": [{
+                "finish_reason": "stop",
+                "delta": {
+                    "reasoning_content": "no filesystem tool offered",
+                    "content": "No filesystem tool available."
+                }
+            }],
+            "usage": {"prompt_tokens": 35, "completion_tokens": 6}
+        }));
+        let (endpoint, server) = fake_vendor_frames(vec![first, last]);
+        let mut command = daemon_command();
+        command.0.env_clear();
+        command.env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", root)
+            .env("DOXA_HOME", &home)
+            .env("DOXA_WORKTREE", "0")
+            .env("LORE_SKIP", "1")
+            .env("DEEPSEEK_API_KEY", "test-key-1234")
+            .env("DOXA_AGENT_PEER_SEND", "1")
+            .env("DOXA_LORE", "0");
+        if let Some(carrier) = std::env::var_os("DOXA_LORE_RS") {
+            command.env("DOXA_LORE_RS", carrier);
+        }
+        command.args([
+            "--runtime-dir", root.to_str().unwrap(),
+            "--cwd", root.to_str().unwrap(),
+            "--session-id", "deepseek-unavailable-tool",
+            "--engine", "deepseek",
+            "--model", "deepseek-flash",
+            "--effort", "high",
+            "--vendor-endpoint", &endpoint,
+            "--linger", "20",
+        ]).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let registry = root.join("registry/deepseek-unavailable-tool.json");
+        wait_for_registry(&mut child, &registry);
+        let entry: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+        let mut process = Process {
+            child,
+            registry,
+            socket: PathBuf::from(entry["daemon_socket"].as_str().unwrap()),
+        };
+        let (mut reader, mut socket) = process.connect();
+        receive(&mut reader);
+        send(&mut socket, json!({"type": "attach", "cursor": null}));
+        send(&mut socket, json!({"type": "prompt", "id": 1, "text": "check files"}));
+        let mut events = Vec::new();
+        for _ in 0..48 {
+            let frame = receive(&mut reader);
+            if frame["type"] == "event" {
+                let done = frame["event"]["type"] == "turn_done";
+                events.push(frame["event"].clone());
+                if done { break; }
+            }
+        }
+        assert!(!events.iter().any(|e| e["type"] == "needs_input"));
+        let tool_call = events.iter().find(|e| e["type"] == "tool_call").unwrap();
+        assert_eq!(tool_call["data"]["name"], "read_file");
+        let tool_result = events.iter().find(|e| e["type"] == "tool_result").unwrap();
+        assert_eq!(tool_result["data"]["name"], "read_file");
+        assert_eq!(tool_result["data"]["is_error"], true);
+        assert_eq!(tool_result["data"]["failure_category"], "tool_unavailable");
+        let done = events.iter().find(|e| e["type"] == "turn_done").unwrap();
+        assert_eq!(done["data"]["is_error"], false);
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        let tool_msg = requests[1]["messages"].as_array().unwrap().iter()
+            .find(|row| row["role"] == "tool").unwrap();
+        assert_eq!(tool_msg["tool_call_id"], "read-1");
+        let content: Value = serde_json::from_str(tool_msg["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content["is_error"], true);
+        assert_eq!(content["error"], "tool_unavailable");
+        let offered = content["available_tools"].as_array().unwrap();
+        assert!(offered.contains(&json!(doxa_engines::peer_tools::LIST)));
+
+        send(&mut socket, json!({"type": "call", "id": 2, "method": "stop", "params": {}}));
+        assert_eq!(claude_receive_until(&mut reader, |row| row["type"] == "reply" && row["id"] == 2)["ok"], true);
+        wait_until(|| process.exited());
+    }
+
+    #[test]
     fn vendor_missing_credential_rejects_session_before_socket() {
         let dir = tempfile::tempdir().unwrap();
         let output = daemon_command()

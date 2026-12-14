@@ -1397,7 +1397,7 @@ fn done_vendor_error(error:&Error)->Value {
         Error::Cancelled=>"Vendor turn cancelled",Error::Timeout=>"Vendor turn timed out",
         Error::MissingCredential(_)=>"Vendor credential unavailable",
         Error::MissingReasoningHistory=>"DeepSeek reasoning history unavailable; start a new session or restart with --effort none",
-        Error::UnexpectedToolCall|Error::InvalidToolCall=>"Vendor offered an unavailable tool",
+        Error::UnexpectedToolCall|Error::InvalidToolCall=>"Vendor requested an unavailable tool",
         _=>"Vendor turn failed",
     };
     let mut event=done(&format!("{message} ({category})"));event["data"]["failure_category"]=json!(category);event

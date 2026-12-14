@@ -902,3 +902,140 @@ fn turn_images_accept_only_bounded_inline_png_or_jpeg_data_urls() {
     assert!(matches!(TurnImages::new(vec![image_part(PNG_B64)], 0), Err(Error::InvalidImageInput)), "zero is never a token bound");
     assert_eq!(TurnImages::new(vec![image_part(PNG_B64); 4], 1024).unwrap().token_bound(), Some(4096));
 }
+
+struct RecordingUnavailableGate {
+    execute_calls: usize,
+    unavailable: Vec<String>,
+    include_definitions: bool,
+}
+
+impl ToolGate for RecordingUnavailableGate {
+    fn definitions(&self) -> Vec<serde_json::Value> {
+        if self.include_definitions {
+            vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "mcp__doxa__peer_list",
+                    "description": "List peers",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            })]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn execute<'a>(&'a mut self, call: &'a ToolCall) -> BoxFuture<'a, Result<serde_json::Value, ()>> {
+        self.execute_calls += 1;
+        let name = call.name.clone();
+        Box::pin(async move { Ok(json!({"ok": true, "tool": name})) })
+    }
+
+    fn unavailable_tool(&mut self, call: &ToolCall) -> Result<(), ()> {
+        self.unavailable.push(call.name.clone());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn unavailable_tool_call_returns_recoverable_tool_error_with_offered_names() {
+    let _credential_guard = credential_guard().await;
+    std::env::set_var("DEEPSEEK_API_KEY", "test-secret-1234");
+    // Step 1: DeepSeek emits finish_reason "stop" alongside an unoffered tool call (read_file).
+    // Step 2: DeepSeek recovers using the offered mcp__doxa__peer_list tool name.
+    // Step 3: DeepSeek emits final text answer.
+    let first = "data: {\"model\":\"deepseek-flash\",\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{\"reasoning_content\":\"check files\",\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n";
+    let second = "data: {\"model\":\"deepseek-flash\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{\"reasoning_content\":\"list peers instead\",\"tool_calls\":[{\"index\":0,\"id\":\"call-2\",\"function\":{\"name\":\"mcp__doxa__peer_list\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":6}}\n\ndata: [DONE]\n\n";
+    let third = "data: {\"model\":\"deepseek-flash\",\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{\"content\":\"No filesystem tool is available.\"}}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
+    let (url, task) = multi_server(vec![first, second, third]);
+    let (_, cancel) = watch::channel(false);
+    let mut history = Vec::new();
+    let mut gate = RecordingUnavailableGate { execute_calls: 0, unavailable: Vec::new(), include_definitions: true };
+    let outcome = run_turn_local(
+        Vendor::DeepSeek,
+        &url,
+        "deepseek-flash",
+        "high",
+        &mut history,
+        "check files",
+        Some(&mut gate),
+        cancel,
+        Duration::from_secs(3),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let requests = task.join().unwrap().0;
+    assert_eq!(gate.unavailable, ["read_file"]);
+    assert_eq!(gate.execute_calls, 1);
+    assert_eq!(outcome.text, "No filesystem tool is available.");
+    assert_eq!(outcome.requests, 3);
+    assert_eq!(requests[1]["messages"][2]["tool_call_id"], "call-1");
+    let tool_reply: serde_json::Value = serde_json::from_str(requests[1]["messages"][2]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(tool_reply["is_error"], true);
+    assert_eq!(tool_reply["error"], "tool_unavailable");
+    assert_eq!(tool_reply["available_tools"], json!(["mcp__doxa__peer_list"]));
+}
+
+#[tokio::test]
+async fn repeated_unavailable_tool_calls_stop_at_turn_request_limit() {
+    let _credential_guard = credential_guard().await;
+    std::env::set_var("DEEPSEEK_API_KEY", "test-secret-1234");
+    let step = "data: {\"model\":\"deepseek-flash\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{\"reasoning_content\":\"retry missing tool\",\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n";
+    let (url, task) = multi_server(vec![step, step]);
+    let (_, cancel) = watch::channel(false);
+    let mut history = Vec::new();
+    let mut gate = RecordingUnavailableGate { execute_calls: 0, unavailable: Vec::new(), include_definitions: true };
+    let limits = TurnLimits { input_bytes: 16384, output_tokens: 128, max_requests: Some(2) };
+    let error = doxa_vendors::run_turn_limited_local(
+        Vendor::DeepSeek,
+        &url,
+        "deepseek-flash",
+        "high",
+        &mut history,
+        "check files",
+        Some(&mut gate),
+        cancel,
+        Duration::from_secs(3),
+        |_| {},
+        limits,
+    )
+    .await
+    .unwrap_err();
+    let _ = task.join().unwrap();
+    assert_eq!(error, Error::ToolLimit);
+    assert_eq!(gate.execute_calls, 0);
+    assert_eq!(gate.unavailable, ["read_file", "read_file"]);
+    assert!(history.is_empty());
+}
+
+#[tokio::test]
+async fn gate_without_definitions_still_rejects_unexpected_tool_calls() {
+    let _credential_guard = credential_guard().await;
+    std::env::set_var("DEEPSEEK_API_KEY", "test-secret-1234");
+    let body = "data: {\"model\":\"deepseek-flash\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{\"reasoning_content\":\"try\",\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n";
+    let (url, task) = multi_server(vec![body]);
+    let (_, cancel) = watch::channel(false);
+    let mut history = Vec::new();
+    let mut gate = RecordingUnavailableGate { execute_calls: 0, unavailable: Vec::new(), include_definitions: false };
+    let error = run_turn_local(
+        Vendor::DeepSeek,
+        &url,
+        "deepseek-flash",
+        "high",
+        &mut history,
+        "check files",
+        Some(&mut gate),
+        cancel,
+        Duration::from_secs(3),
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    let requests = task.join().unwrap().0;
+    assert_eq!(error, Error::UnexpectedToolCall);
+    assert!(requests[0].get("tools").is_none());
+    assert!(history.is_empty());
+    assert_eq!(gate.execute_calls, 0);
+    assert!(gate.unavailable.is_empty());
+}
