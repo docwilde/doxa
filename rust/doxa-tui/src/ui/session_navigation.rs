@@ -1214,6 +1214,11 @@ impl App {
         }
         group.active = group.active.min(group.tabs.len().saturating_sub(1));
         group.scroll = 0;
+        if !self.remote_mode && !crate::remote_client::valid_target(&id)
+            && !offline && !self.groups.iter().any(|group| group.tabs.contains(&id))
+            && !self.pending_detaches.contains(&id) {
+            self.pending_detaches.push(id.clone());
+        }
         self.notice = if offline {
             format!("Past session closed · {id}")
         } else {

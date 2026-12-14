@@ -147,6 +147,10 @@ impl DaemonClient {
         !self.queued.is_empty()||!self.pending_bytes.is_empty()||!self.reader.buffer().is_empty()
     }
 
+    pub(crate) fn disconnect_handle(&self) -> io::Result<UnixStream> {
+        self.writer.try_clone()
+    }
+
     /// Deadline bounds socket connect, hello and attach together. Used by
     /// fleet teardown so a blocked listener cannot escape the shared deadline.
     pub(crate) fn connect_until(path: &Path, cursor: Option<u64>, deadline: Instant) -> Result<Self, TransportError> {

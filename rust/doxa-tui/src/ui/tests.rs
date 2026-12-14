@@ -4783,11 +4783,37 @@ for line in sys.stdin:
         assert_eq!(app.groups[0].tabs, ["second"]);
         assert!(!app.should_quit);
         assert!(app.detached_this_run.contains(&"first".to_owned()));
+        assert_eq!(app.pending_detaches, ["first"]);
         app.handle(Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)));
         assert!(app.should_quit);
         assert!(app.killed_this_run.is_empty());
         assert_eq!(app.groups[0].tabs, ["second"]);
         assert_eq!(app.groups[1].tabs, ["other"]);
+    }
+
+    #[test]
+    fn ctrl_w_queues_detach_command_only_for_live_local_tabs() {
+        let mut app = App::default();
+        app.apply_update(DaemonUpdate::Upsert(Session {
+            id: "live".into(), title: "live".into(), collection: String::new(),
+            transcript: String::new(), status: "Ready".into(),
+        }));
+        app.apply_update(DaemonUpdate::Upsert(Session {
+            id: "dead".into(), title: "dead".into(), collection: String::new(),
+            transcript: String::new(), status: "Stopped".into(),
+        }));
+        app.offline_ids.insert("dead".into());
+        app.groups[0].active = 0; // "live"
+        app.handle(Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)));
+        assert_eq!(app.pending_detaches, ["live"]);
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        assert!(!super::terminal_loop::dispatch_detaches(&mut app, &tx));
+        assert!(app.pending_detaches.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(crate::bridge::WorkerCommand::Detach(id)) if id == "live"));
+
+        // Closing an already-offline past tab must not queue a live bridge detach.
+        app.handle(Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)));
+        assert!(app.pending_detaches.is_empty());
     }
 
     #[test]

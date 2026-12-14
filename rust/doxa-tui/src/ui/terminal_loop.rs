@@ -78,7 +78,7 @@ fn command_target(command:&crate::bridge::WorkerCommand)->Option<&str>{
         Launch(..)=>None,
         Attach(id,..)|AttachRuntime(id,..)|Prompt(id,..)|PromptAttachments(id,..)|Answer(id,..)|Peers(id)|Message(id,..)|Models(id)
         |SetModel(id,..)|SetEffort(id,..)|SetPermissionMode(id,..)|SetIsolation(id,..)|Branch(id,..)
-        |QueueList(id)|ContextDetail(id)|RemoteHistory(id,..)|QueueCancel(id,..)|StopTask(id,..)|AcceptUnknownSpend(id)|TaskOutput(id,..)|Status(id)|RefreshBilling(id)|Stop(id)
+        |QueueList(id)|ContextDetail(id)|RemoteHistory(id,..)|QueueCancel(id,..)|StopTask(id,..)|AcceptUnknownSpend(id)|TaskOutput(id,..)|Status(id)|RefreshBilling(id)|Stop(id)|Detach(id)
         |FinalizeForClear(id)=>Some(id),
     }
 }
@@ -726,6 +726,10 @@ fn run_loop_with_remote(
                 app.notice = "Session stop unavailable · daemon connection closed".into();
                 changed = true;
             }
+            if !app.pending_detaches.is_empty() {
+                app.pending_detaches.clear();
+                changed = true;
+            }
             if !app.clear_stop_after_save.is_empty() {
                 app.clear_stop_after_save.clear();
                 app.notice =
@@ -762,6 +766,7 @@ fn run_loop_with_remote(
         }
         if let Some(sender) = &prompt_sender {
             let disconnected = dispatch_launches(&mut app, sender);
+            let disconnected = dispatch_detaches(&mut app, sender) || disconnected;
             let disconnected = dispatch_attaches(&mut app, sender) || disconnected;
             let disconnected = dispatch_prompts(&mut app, sender) || disconnected;
             let disconnected = dispatch_answers(&mut app, sender) || disconnected;
@@ -964,6 +969,27 @@ fn dispatch_remote_history(app:&mut App,sender:&SyncSender<crate::bridge::Worker
                 app.remote_history_loading.clear();app.notice="Remote history unavailable".into();return true;
             },
             Err(_)=>unreachable!(),
+        }
+    }
+    false
+}
+
+pub(super) fn dispatch_detaches(
+    app: &mut App,
+    sender: &SyncSender<crate::bridge::WorkerCommand>,
+) -> bool {
+    let mut detaches = std::mem::take(&mut app.pending_detaches).into_iter();
+    while let Some(id) = detaches.next() {
+        match sender.try_send(crate::bridge::WorkerCommand::Detach(id)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(crate::bridge::WorkerCommand::Detach(id))) => {
+                app.pending_detaches.extend(std::iter::once(id).chain(detaches));
+                return false;
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                return true;
+            }
+            Err(_) => unreachable!(),
         }
     }
     false

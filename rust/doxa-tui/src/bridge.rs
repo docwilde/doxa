@@ -50,7 +50,25 @@ pub enum WorkerCommand {
     Status(String),
     RefreshBilling(String),
     Stop(String),
+    Detach(String),
     FinalizeForClear(String),
+}
+
+struct Route {
+    tx: SyncSender<WorkerCommand>,
+    connected: Arc<AtomicBool>,
+    detached: Arc<AtomicBool>,
+    disconnect: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
+}
+
+impl Route {
+    fn detach(self) {
+        let mut slot = self.disconnect.lock().unwrap_or_else(|poison| poison.into_inner());
+        self.detached.store(true, Ordering::Release);
+        if let Some(stream) = slot.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 fn safe_queue_rows(reply: &Value) -> Vec<QueueRow> {
@@ -73,7 +91,7 @@ fn safe_queue_rows_with_client(reply: &Value, mut lore: Option<doxa_lore::LoreCl
 }
 
 fn attach_worker(session: &Session, frames: &SyncSender<WorkerFrame>, guard: &Arc<Mutex<bool>>)
-    -> io::Result<(SyncSender<WorkerCommand>, Arc<AtomicBool>, JoinHandle<()>)> {
+    -> io::Result<(Route, JoinHandle<()>)> {
     let (mut client, snapshot) = DaemonClient::connect_for_restore(&session.socket).map_err(io::Error::other)?;
     if client.hello["session_id"] != session.id {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "session identity changed during attach"));
@@ -82,6 +100,10 @@ fn attach_worker(session: &Session, frames: &SyncSender<WorkerFrame>, guard: &Ar
     let (tx, rx) = mpsc::sync_channel(32);
     let connected = Arc::new(AtomicBool::new(true));
     let connected_worker = Arc::clone(&connected);
+    let detached = Arc::new(AtomicBool::new(false));
+    let detached_worker = Arc::clone(&detached);
+    let disconnect = Arc::new(Mutex::new(client.disconnect_handle().ok()));
+    let disconnect_worker = Arc::clone(&disconnect);
     let path = session.socket.clone();
     let id = session.id.clone();
     let title = session.title.clone();
@@ -93,8 +115,11 @@ fn attach_worker(session: &Session, frames: &SyncSender<WorkerFrame>, guard: &Ar
         let cleared = AtomicBool::new(false);
         let mut current = (client, snapshot);
         loop {
-            worker_loop(current.0, current.1, &frames, &rx, &cursor, Some(&guard), &stopped, &cleared);
+            worker_loop(current.0, current.1, &frames, &rx, &cursor, Some(&guard), &stopped, &cleared, Some(&detached_worker));
             connected_worker.store(false, Ordering::Release);
+            if detached_worker.load(Ordering::Acquire) {
+                return;
+            }
             if stopped.load(Ordering::Acquire) {
                 if !cleared.load(Ordering::Acquire) { revoke(&guard); }
                 while let Ok(command) = rx.try_recv() {
@@ -107,14 +132,26 @@ fn attach_worker(session: &Session, frames: &SyncSender<WorkerFrame>, guard: &Ar
             loop {
                 match rx.recv_timeout(Duration::from_millis(250)) {
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Ok(WorkerCommand::Detach(_)) => return,
                     Ok(command) => { let _ = frames.send(rejection_frame(command, "Daemon reconnecting")); }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if detached_worker.load(Ordering::Acquire) {
+                    return;
                 }
                 let runtime=path.parent().unwrap_or(Path::new("/"));
                 let reconnect=crate::discovery::sessions_in(runtime).ok().and_then(|sessions|sessions.into_iter().find(|session|session.id==id)).map(|session|session.socket).unwrap_or_else(||path.clone());
                 let replay=if reconnect==path{Some(cursor.load(Ordering::Relaxed))}else{None};
                 match DaemonClient::connect(&reconnect, replay) {
                     Ok(mut client) if client.hello["session_id"] == id => {
+                        let handle = client.disconnect_handle().ok();
+                        {
+                            let mut slot = disconnect_worker.lock().unwrap_or_else(|poison| poison.into_inner());
+                            if detached_worker.load(Ordering::Acquire) {
+                                return;
+                            }
+                            *slot = handle;
+                        }
                         if !title.is_empty() { client.hello["title"] = Value::String(title.clone()); }
                         connected_worker.store(true, Ordering::Release);
                         current = (client, None);
@@ -125,11 +162,19 @@ fn attach_worker(session: &Session, frames: &SyncSender<WorkerFrame>, guard: &Ar
             }
         }
     });
-    Ok((tx, connected, worker))
+    Ok((Route { tx, connected, detached, disconnect }, worker))
 }
 
 fn revoke(guard: &Mutex<bool>) {
     *guard.lock().unwrap_or_else(|poison| poison.into_inner()) = false;
+}
+
+fn revoke_unless_detached(guard: Option<&Mutex<bool>>, detached: Option<&AtomicBool>) {
+    if !detached.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        if let Some(guard) = guard {
+            revoke(guard);
+        }
+    }
 }
 
 /// Each session owns its socket, replay cursor, and bounded command queue.
@@ -170,7 +215,7 @@ pub(crate) fn connect_sessions_inner(sessions:&[Session],readonly_restore:bool)-
     let mut workers = Vec::new();
     let mut live_ids = Vec::new();
     for session in sessions {
-        let (tx, connected, worker) = match attach_worker(session, &frame_tx, &complete) {
+        let (route, worker) = match attach_worker(session, &frame_tx, &complete) {
             Ok(pair) => pair,
             _ => {
                 revoke(&complete);
@@ -178,7 +223,7 @@ pub(crate) fn connect_sessions_inner(sessions:&[Session],readonly_restore:bool)-
                 continue;
             }
         };
-        routes.insert(session.id.clone(), (tx, Arc::clone(&connected)));
+        routes.insert(session.id.clone(), route);
         live_ids.push(session.id.clone());
         workers.push(worker);
     }
@@ -199,9 +244,11 @@ pub(crate) fn connect_sessions_inner(sessions:&[Session],readonly_restore:bool)-
                 launches_in_flight = launches_in_flight.saturating_sub(1);
                 match result {
                     Ok(session) => match attach_worker(&session, &router_frames, &router_guard) {
-                    Ok((tx, connected, worker)) => {
+                    Ok((route, worker)) => {
                         let id = session.id.clone();
-                        routes.insert(id.clone(), (tx.clone(), connected));
+                        let tx = route.tx.clone();
+                        added_workers.retain(|worker| !worker.is_finished());
+                        routes.insert(id.clone(), route);
                         added_workers.push(worker);
                         let _ = router_frames.send(WorkerFrame::Launch { group, result: LaunchResult::Attached { session_id: id.clone() } });
                         if let Some(prompt) = prompt {
@@ -227,8 +274,8 @@ pub(crate) fn connect_sessions_inner(sessions:&[Session],readonly_restore:bool)-
                         WorkerCommand::AttachRuntime(id,group,runtime)=>(id,group,Some(runtime)),
                         _=>unreachable!(),
                     };
-                    if let Some((_, connected)) = routes.get(&id) {
-                        let result=if connected.load(Ordering::Acquire) {Ok(())} else {Err("Daemon reconnecting; draft retained, retry after connection restores".into())};
+                    if let Some(route) = routes.get(&id) {
+                        let result=if route.connected.load(Ordering::Acquire) {Ok(())} else {Err("Daemon reconnecting; draft retained, retry after connection restores".into())};
                         let _ = router_frames.send(WorkerFrame::Attach { session_id: id, group, result });
                         continue;
                     }
@@ -246,8 +293,9 @@ pub(crate) fn connect_sessions_inner(sessions:&[Session],readonly_restore:bool)-
                     let result = session.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound,
                         "session is no longer live")).and_then(|s| attach_worker(s, &router_frames, &router_guard));
                     match result {
-                        Ok((tx, connected, worker)) => {
-                            routes.insert(id.clone(), (tx, connected));
+                        Ok((route, worker)) => {
+                            added_workers.retain(|worker| !worker.is_finished());
+                            routes.insert(id.clone(), route);
                             added_workers.push(worker);
                             let _ = router_frames.send(WorkerFrame::Attach { session_id: id, group, result: Ok(()) });
                         }
@@ -265,6 +313,13 @@ pub(crate) fn connect_sessions_inner(sessions:&[Session],readonly_restore:bool)-
                     thread::spawn(move || { let _ = reply.send((launch::spawn(&options), prompt, group)); });
                     continue;
                 }
+                WorkerCommand::Detach(id) => {
+                    if let Some(route) = routes.remove(&id) {
+                        route.detach();
+                    }
+                    added_workers.retain(|worker| !worker.is_finished());
+                    continue;
+                }
                 other => other,
             };
             let id = match &command {
@@ -275,17 +330,17 @@ pub(crate) fn connect_sessions_inner(sessions:&[Session],readonly_restore:bool)-
                 | WorkerCommand::TaskOutput(id, _, _) | WorkerCommand::StopTask(id, _) | WorkerCommand::AcceptUnknownSpend(id) | WorkerCommand::QueueCancel(id, _) | WorkerCommand::RemoteHistory(id,_) => id,
                 WorkerCommand::Message(id, _, _) | WorkerCommand::Stop(id)
                 | WorkerCommand::FinalizeForClear(id) => id,
-                WorkerCommand::Launch(_, _, _) | WorkerCommand::Attach(_, _) | WorkerCommand::AttachRuntime(_,_,_) => unreachable!(),
+                WorkerCommand::Launch(_, _, _) | WorkerCommand::Attach(_, _) | WorkerCommand::AttachRuntime(_,_,_) | WorkerCommand::Detach(_) => unreachable!(),
             };
-            let Some((route, connected)) = routes.get(id) else {
+            let Some(route) = routes.get(id) else {
                 let _ = router_frames.send(rejection_frame(command, "Session is not attached"));
                 continue;
             };
-            if !connected.load(Ordering::Acquire) {
+            if !route.connected.load(Ordering::Acquire) {
                 let _ = router_frames.send(rejection_frame(command, "Daemon reconnecting"));
                 continue;
             }
-            match route.try_send(command) {
+            match route.tx.try_send(command) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full(command)) => {
                     let _ = router_frames.send(rejection_frame(command, "Daemon command queue full"));
@@ -337,6 +392,7 @@ pub(crate) fn rejection_frame(command: WorkerCommand, message: &str) -> WorkerFr
         WorkerCommand::AcceptUnknownSpend(id) => command_frame(id, CommandResult::AcceptUnknownSpend { status }),
         WorkerCommand::TaskOutput(id, task_id, _) => command_frame(id, CommandResult::TaskOutput { status, task_id, output: Value::Null }),
         WorkerCommand::Stop(id) => command_frame(id, CommandResult::Stop { status, for_clear: false }),
+        WorkerCommand::Detach(session_id) => WorkerFrame::Notice { session_id, message: message.into() },
         WorkerCommand::FinalizeForClear(id) => command_frame(id, CommandResult::Stop { status, for_clear: true }),
     }
 }
@@ -428,7 +484,7 @@ fn spawn_worker_with_snapshot(client: DaemonClient, snapshot: Option<crate::tran
         let cursor = AtomicU64::new(client.cursor);
         let stopped = AtomicBool::new(false);
         let cleared = AtomicBool::new(false);
-        worker_loop(client, snapshot, &frame_tx, &prompt_rx, &cursor, None, &stopped, &cleared);
+        worker_loop(client, snapshot, &frame_tx, &prompt_rx, &cursor, None, &stopped, &cleared, None);
     });
     (frame_rx, prompt_tx, worker)
 }
@@ -442,6 +498,7 @@ fn worker_loop(
     roster_guard: Option<&Mutex<bool>>,
     stopped: &AtomicBool,
     cleared: &AtomicBool,
+    detached: Option<&AtomicBool>,
 ) {
     let session_id = client.hello["session_id"]
         .as_str()
@@ -465,7 +522,11 @@ fn worker_loop(
     loop {
         // Bound prompt work so a burst cannot starve incoming daemon events.
         for _ in 0..32 {
+            if detached.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return;
+            }
             match prompts.try_recv() {
+                Ok(WorkerCommand::Detach(_)) => return,
                 Ok(command @ (WorkerCommand::Stop(_) | WorkerCommand::FinalizeForClear(_))) => {
                     let (id, for_clear) = match command {
                         WorkerCommand::Stop(id) => (id, false),
@@ -647,7 +708,7 @@ fn worker_loop(
                         else { Err(TransportError::Malformed("queue target is not attached")) };
                     cursor.store(client.cursor, Ordering::Relaxed);
                     if matches!(result, Err(TransportError::Closed)) {
-                        if let Some(guard) = roster_guard { revoke(guard); }
+                        revoke_unless_detached(roster_guard, detached);
                     }
                     let frame = match &result {
                         Ok(reply) if reply["ok"] == true => CommandResult::QueueList { status: ReplyStatus { ok: true, error: None }, rows: safe_queue_rows(reply) },
@@ -667,7 +728,7 @@ fn worker_loop(
                     cursor.store(client.cursor, Ordering::Relaxed);
                     let closed = matches!(result, Err(TransportError::Closed));
                     if closed {
-                        if let Some(guard) = roster_guard { revoke(guard); }
+                        revoke_unless_detached(roster_guard, detached);
                     }
                     let (status, output) = match result {
                         Ok(reply) => (ReplyStatus::from_wire(&reply), reply),
@@ -684,7 +745,7 @@ fn worker_loop(
                     cursor.store(client.cursor, Ordering::Relaxed);
                     let closed = matches!(result, Err(TransportError::Closed));
                     if closed {
-                        if let Some(guard) = roster_guard { revoke(guard); }
+                        revoke_unless_detached(roster_guard, detached);
                     }
                     let status = match &result { Ok(reply) => ReplyStatus::from_wire(reply), Err(error) => ReplyStatus::failed(error.to_string()) };
                     if frames.send(command_frame(id, CommandResult::StopTask { status, task_id })).is_err() || closed { return; }
@@ -695,7 +756,7 @@ fn worker_loop(
                     cursor.store(client.cursor, Ordering::Relaxed);
                     let closed = matches!(result, Err(TransportError::Closed));
                     if closed {
-                        if let Some(guard) = roster_guard { revoke(guard); }
+                        revoke_unless_detached(roster_guard, detached);
                     }
                     let status = match &result { Ok(reply) => ReplyStatus::from_wire(reply), Err(error) => ReplyStatus::failed(error.to_string()) };
                     if frames.send(command_frame(id, CommandResult::AcceptUnknownSpend { status })).is_err() || closed { return; }
@@ -708,7 +769,7 @@ fn worker_loop(
                     } else { Err(TransportError::Malformed("queue target is not attached")) };
                     cursor.store(client.cursor, Ordering::Relaxed);
                     if matches!(result, Err(TransportError::Closed)) {
-                        if let Some(guard) = roster_guard { revoke(guard); }
+                        revoke_unless_detached(roster_guard, detached);
                     }
                     let status = match &result { Ok(reply) => ReplyStatus::from_wire(reply), Err(error) => ReplyStatus::failed(error.to_string()) };
                     if frames.send(command_frame(id, CommandResult::QueueCancel { status, queue_id })).is_err() { return; }
@@ -725,7 +786,7 @@ fn worker_loop(
                     let result = client.call("answer_needs_input", params);
                     cursor.store(client.cursor, Ordering::Relaxed);
                     if matches!(result, Err(TransportError::Closed)) {
-                        if let Some(guard) = roster_guard { revoke(guard); }
+                        revoke_unless_detached(roster_guard, detached);
                     }
                     let frame = match &result {
                         Ok(reply) => CommandResult::Answer { request_id: id, ok: reply["ok"] == true, uncertain: None,
@@ -748,7 +809,7 @@ fn worker_loop(
                     let result = client.call("peers", Map::new());
                     cursor.store(client.cursor, Ordering::Relaxed);
                     if matches!(result, Err(TransportError::Closed)) {
-                        if let Some(guard) = roster_guard { revoke(guard); }
+                        revoke_unless_detached(roster_guard, detached);
                     }
                     let reply = match &result {
                         Ok(reply) => CommandResult::PeerRoster { status: ReplyStatus::from_wire(reply), peers: wire_value(reply, "peers") },
@@ -761,7 +822,7 @@ fn worker_loop(
                     let history = client.call("peer_history", params);
                     cursor.store(client.cursor, Ordering::Relaxed);
                     if matches!(history, Err(TransportError::Closed)) {
-                        if let Some(guard) = roster_guard { revoke(guard); }
+                        revoke_unless_detached(roster_guard, detached);
                     }
                     let reply = match &history {
                         Ok(reply) => CommandResult::PeerHistory { status: ReplyStatus::from_wire(reply), messages: wire_value(reply, "messages") },
@@ -783,7 +844,7 @@ fn worker_loop(
                     let result = client.call("msg", params);
                     cursor.store(client.cursor, Ordering::Relaxed);
                     if matches!(result, Err(TransportError::Closed)) {
-                        if let Some(guard) = roster_guard { revoke(guard); }
+                        revoke_unless_detached(roster_guard, detached);
                     }
                     let reply = match &result {
                         Ok(reply) => CommandResult::PeerMessage { status: ReplyStatus::from_wire(reply), uncertain: None,
@@ -833,7 +894,7 @@ fn worker_loop(
                         }
                         Err(error) => {
                             if matches!(error, TransportError::Closed) {
-                                if let Some(guard) = roster_guard { revoke(guard); }
+                                revoke_unless_detached(roster_guard, detached);
                             }
                             // Once bytes may have been written, a missing reply does not
                             // prove that the daemon rejected the prompt. Keep the draft
@@ -877,7 +938,10 @@ fn worker_loop(
             }
             Ok(None) => {}
             Err(error) => {
-                if let Some(guard) = roster_guard { revoke(guard); }
+                if detached.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return;
+                }
+                revoke_unless_detached(roster_guard, detached);
                 let message = match error {
                     TransportError::Closed => "Daemon disconnected",
                     TransportError::FrameTooLarge => "Daemon sent an oversized frame",
@@ -1099,17 +1163,71 @@ mod tests {
             scope_key:String::new(), clients:None, started_at:String::new() };
         let (frame_tx, frame_rx) = mpsc::sync_channel(16);
         let complete = Arc::new(Mutex::new(true));
-        let (commands, _, worker) = attach_worker(&session, &frame_tx, &complete).unwrap();
+        let (route, worker) = attach_worker(&session, &frame_tx, &complete).unwrap();
         let hello = frame_rx.recv_timeout(Duration::from_secs(2)).unwrap().into_legacy_value();
         assert_eq!(hello["type"], "hello");
         assert_eq!(hello["title"], "gpt-6-sol@main/doxa");
-        commands.send(WorkerCommand::FinalizeForClear("old".into())).unwrap();
+        route.tx.send(WorkerCommand::FinalizeForClear("old".into())).unwrap();
         let reply = frame_rx.recv_timeout(Duration::from_secs(2)).unwrap().into_legacy_value();
         assert_eq!(reply["type"], "clear_finalize_reply");
         assert_eq!(reply["ok"], true);
         worker.join().unwrap();
         server.join().unwrap();
         assert!(*complete.lock().unwrap());
+    }
+
+    #[test]
+    fn detach_closes_socket_immediately_without_revoking_complete_gate_or_disconnect_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (eof_tx, eof_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            writeln!(socket, "{}", json!({"type":"hello", "proto":1,
+                "session_id":"tab-a", "engine":"codex", "cwd":"/repo", "next_seq":0})).unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap(); // attach
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            let _ = eof_tx.send(n == 0);
+        });
+        let session = Session { id:"tab-a".into(), title:String::new(), socket:path,
+            scope_key:String::new(), clients:None, started_at:String::new() };
+        let bridge = connect_sessions(&[session]).unwrap();
+        let hello = bridge.frames.recv_timeout(Duration::from_secs(2)).unwrap().into_legacy_value();
+        assert_eq!(hello["type"], "hello");
+        assert!(*bridge.complete.lock().unwrap());
+
+        bridge.commands.send(WorkerCommand::Detach("tab-a".into())).unwrap();
+        assert_eq!(eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(), true);
+        server.join().unwrap();
+        assert!(*bridge.complete.lock().unwrap(), "intentional tab detach must keep complete roster gate true");
+
+        // Route must have been removed immediately; subsequent commands reject cleanly without reconnect notice.
+        bridge.commands.send(WorkerCommand::Prompt("tab-a".into(), "after detach".into())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_rejected = false;
+        while Instant::now() < deadline {
+            match bridge.frames.recv_timeout(Duration::from_millis(50)) {
+                Ok(WorkerFrame::Notice { message, .. }) => {
+                    panic!("unexpected notice after intentional detach: {message}");
+                }
+                Ok(WorkerFrame::PromptFailed { session_id, message, .. }) => {
+                    assert_eq!(session_id, "tab-a");
+                    assert_eq!(message, "Session is not attached");
+                    saw_rejected = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_rejected);
+        assert!(*bridge.complete.lock().unwrap());
+        bridge.shutdown();
     }
 
     #[test]
