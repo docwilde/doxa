@@ -906,6 +906,314 @@ pub struct ShellExecOutput {
     pub truncated: bool,
 }
 
+const MAX_SHELL_COMMAND_BYTES: usize = 32 * 1024;
+const MAX_SHELL_STREAM_BYTES: usize = 512 * 1024;
+const SHELL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+const SHELL_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+const SHELL_CLEANUP_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
+const CONTAINER_SHELL_SUPERVISOR: &str = r#"import os, signal, subprocess, sys, threading
+proc = subprocess.Popen(
+    ["/bin/bash", "--noprofile", "--norc", "-c", sys.argv[1]],
+    cwd="/workspace",
+    env={"HOME": "/home/doxa", "TMPDIR": "/work-cache/tmp", "PATH": "/usr/local/bin:/usr/bin:/bin", "TERM": "dumb"},
+    stdin=subprocess.DEVNULL,
+    start_new_session=True,
+)
+done = threading.Event()
+lock = threading.Lock()
+def watch_stdin():
+    try:
+        while sys.stdin.buffer.read(1):
+            pass
+    except Exception:
+        pass
+    with lock:
+        if done.is_set():
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except Exception:
+            pass
+    if done.wait(0.2):
+        return
+    with lock:
+        if done.is_set():
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
+threading.Thread(target=watch_stdin, daemon=True).start()
+os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+with lock:
+    done.set()
+    rc = proc.wait()
+sys.exit(128 - rc if rc < 0 else rc)"#;
+
+fn validate_shell_request(manifest: &Manifest, command: &str) -> io::Result<()> {
+    if !matches!(manifest.profile, Profile::DockerOpen | Profile::DockerOffline) {
+        return Err(error("container shell execution requires docker-open or docker-offline"));
+    }
+    if command.is_empty() {
+        return Err(error("shell command must not be empty"));
+    }
+    if command.len() > MAX_SHELL_COMMAND_BYTES {
+        return Err(error("shell command exceeds 32 KiB limit"));
+    }
+    if command.as_bytes().contains(&0) {
+        return Err(error("shell command must not contain NUL bytes"));
+    }
+    Ok(())
+}
+
+fn build_shell_exec_command(policy: &Policy, container_id: &str, command: &str) -> Command {
+    let mut cmd = docker(policy);
+    cmd.args([
+        "exec",
+        "-i",
+        "--workdir",
+        "/workspace",
+        "--env",
+        "HOME=/home/doxa",
+        "--env",
+        "TMPDIR=/work-cache/tmp",
+        "--env",
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "--env",
+        "TERM=dumb",
+        container_id,
+        "/usr/bin/python3",
+        "-c",
+        CONTAINER_SHELL_SUPERVISOR,
+        command,
+    ]);
+    cmd
+}
+
+struct ShellStreamState {
+    bytes: Vec<u8>,
+    truncated: bool,
+    eof: bool,
+}
+
+impl ShellStreamState {
+    fn shared() -> std::sync::Arc<(std::sync::Mutex<Self>, std::sync::Condvar)> {
+        std::sync::Arc::new((
+            std::sync::Mutex::new(Self {
+                bytes: Vec::new(),
+                truncated: false,
+                eof: false,
+            }),
+            std::sync::Condvar::new(),
+        ))
+    }
+}
+
+fn spawn_bounded_stream_reader(
+    mut pipe: impl Read + Send + 'static,
+    shared: std::sync::Arc<(std::sync::Mutex<ShellStreamState>, std::sync::Condvar)>,
+) {
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let (lock, _) = &*shared;
+                    let mut state = lock.lock().unwrap();
+                    let remaining = MAX_SHELL_STREAM_BYTES.saturating_sub(state.bytes.len());
+                    let keep = count.min(remaining);
+                    if keep > 0 {
+                        state.bytes.extend_from_slice(&buffer[..keep]);
+                    }
+                    if count > remaining {
+                        state.truncated = true;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let (lock, cvar) = &*shared;
+        lock.lock().unwrap().eof = true;
+        cvar.notify_all();
+    });
+}
+
+fn collect_stream(
+    shared: &std::sync::Arc<(std::sync::Mutex<ShellStreamState>, std::sync::Condvar)>,
+    deadline: std::time::Instant,
+) -> (Vec<u8>, bool) {
+    let (lock, cvar) = &**shared;
+    let mut state = lock.lock().unwrap();
+    while !state.eof {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let (guard, result) = cvar.wait_timeout(state, remaining).unwrap();
+        state = guard;
+        if result.timed_out() {
+            break;
+        }
+    }
+    (std::mem::take(&mut state.bytes), state.truncated)
+}
+
+fn collect_shell_outputs(
+    stdout_shared: &std::sync::Arc<(std::sync::Mutex<ShellStreamState>, std::sync::Condvar)>,
+    stderr_shared: &std::sync::Arc<(std::sync::Mutex<ShellStreamState>, std::sync::Condvar)>,
+    grace: std::time::Duration,
+) -> (Vec<u8>, Vec<u8>, bool) {
+    let deadline = std::time::Instant::now() + grace;
+    let (stdout, out_truncated) = collect_stream(stdout_shared, deadline);
+    let (stderr, err_truncated) = collect_stream(stderr_shared, deadline);
+    (stdout, stderr, out_truncated || err_truncated)
+}
+
+fn terminate_shell_child(
+    child: &mut std::process::Child,
+    stdin: &mut Option<std::process::ChildStdin>,
+) {
+    drop(stdin.take());
+    let pgid = i32::try_from(child.id()).ok();
+    let deadline = std::time::Instant::now() + SHELL_CLEANUP_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(SHELL_POLL_INTERVAL.min(remaining));
+            }
+            Err(_) => break,
+        }
+    }
+    if let Some(pgid) = pgid {
+        unsafe { libc::kill(-pgid, libc::SIGKILL); }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn shell_exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .or_else(|| status.signal().map(|sig| 128 + sig))
+        .unwrap_or(1)
+}
+
+fn abort_bounded_shell(
+    child: &mut std::process::Child,
+    stdin: &mut Option<std::process::ChildStdin>,
+    stdout_shared: &std::sync::Arc<(std::sync::Mutex<ShellStreamState>, std::sync::Condvar)>,
+    stderr_shared: &std::sync::Arc<(std::sync::Mutex<ShellStreamState>, std::sync::Condvar)>,
+    timed_out: bool,
+    cancelled: bool,
+) -> ShellExecOutput {
+    terminate_shell_child(child, stdin);
+    let (stdout, stderr, truncated) = collect_shell_outputs(
+        stdout_shared,
+        stderr_shared,
+        std::time::Duration::from_millis(50),
+    );
+    ShellExecOutput {
+        exit_code: None,
+        timed_out,
+        cancelled,
+        stdout,
+        stderr,
+        truncated,
+    }
+}
+
+fn execute_bounded_shell(
+    mut command: Command,
+    timeout: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<ShellExecOutput> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    if cancel.load(Ordering::Acquire) {
+        return Ok(ShellExecOutput {
+            exit_code: None,
+            timed_out: false,
+            cancelled: true,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            truncated: false,
+        });
+    }
+    if timeout.is_zero() {
+        return Ok(ShellExecOutput {
+            exit_code: None,
+            timed_out: true,
+            cancelled: false,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            truncated: false,
+        });
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = command.spawn()?;
+    let mut stdin = child.stdin.take();
+    let stdout_shared = ShellStreamState::shared();
+    let stderr_shared = ShellStreamState::shared();
+    spawn_bounded_stream_reader(child.stdout.take().expect("piped stdout"), stdout_shared.clone());
+    spawn_bounded_stream_reader(child.stderr.take().expect("piped stderr"), stderr_shared.clone());
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(abort_bounded_shell(
+                &mut child,
+                &mut stdin,
+                &stdout_shared,
+                &stderr_shared,
+                false,
+                true,
+            ));
+        }
+        if let Some(status) = child.try_wait()? {
+            drop(stdin.take());
+            let (stdout, stderr, truncated) =
+                collect_shell_outputs(&stdout_shared, &stderr_shared, SHELL_DRAIN_GRACE);
+            return Ok(ShellExecOutput {
+                exit_code: Some(shell_exit_code(status)),
+                timed_out: false,
+                cancelled: false,
+                stdout,
+                stderr,
+                truncated,
+            });
+        }
+        let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+        if remaining.is_some_and(|rem| rem.is_zero()) {
+            return Ok(abort_bounded_shell(
+                &mut child,
+                &mut stdin,
+                &stdout_shared,
+                &stderr_shared,
+                true,
+                false,
+            ));
+        }
+        std::thread::sleep(SHELL_POLL_INTERVAL.min(remaining.unwrap_or(SHELL_POLL_INTERVAL)));
+    }
+}
+
 /// Run one bash command inside an active Docker session container (`docker-open`
 /// or `docker-offline`), verifying disk budget and container inspection first.
 pub fn run_shell_command(
@@ -914,6 +1222,278 @@ pub fn run_shell_command(
     timeout: std::time::Duration,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> io::Result<ShellExecOutput> {
-    let _ = (manifest, command, timeout, cancel);
-    Err(error("container shell runner is unimplemented"))
+    validate_shell_request(manifest, command)?;
+    check_disk_budget(manifest)?;
+    inspect(manifest)?;
+    inspect_network(manifest)?;
+    let policy = manifest
+        .policy
+        .as_ref()
+        .ok_or_else(|| error("Docker policy missing"))?;
+    let container_id = manifest
+        .container_id
+        .as_deref()
+        .ok_or_else(|| error("container identity unavailable"))?;
+    let cmd = build_shell_exec_command(policy, container_id, command);
+    execute_bounded_shell(cmd, timeout, cancel)
+}
+
+#[cfg(test)]
+mod shell_runner_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    fn sample_manifest(profile: Profile) -> Manifest {
+        let policy = Policy {
+            image: format!("sha256:{}", "a".repeat(64)),
+            docker_host: "unix:///nonexistent/doxa-test.sock".into(),
+            memory_bytes: 512 * 1024 * 1024,
+            cpus: 1.0,
+            pids: 128,
+            disk_soft_limit_bytes: Some(20 * 1024 * 1024 * 1024),
+            disk_free_floor_bytes: Some(2 * 1024 * 1024 * 1024),
+        };
+        Manifest {
+            version: 1,
+            session_id: "shell-test".into(),
+            profile,
+            policy: (profile != Profile::Native).then_some(policy),
+            policy_hash: "h".into(),
+            creation_policy_hash: "h".into(),
+            source: PathBuf::from("/nonexistent/source"),
+            checkout: PathBuf::from("/nonexistent/checkout"),
+            context_cwd: None,
+            provider_rollout: None,
+            checkout_device: 1,
+            checkout_inode: 2,
+            base_sha: "a".repeat(40),
+            branch: "doxa/shell-test".into(),
+            private_home: PathBuf::from("/nonexistent/home"),
+            cache: PathBuf::from("/nonexistent/cache"),
+            broker: PathBuf::from("/nonexistent/broker"),
+            container_id: (profile != Profile::Native).then(|| "b".repeat(64)),
+            nonce: "c".repeat(48),
+            state: "ready".into(),
+        }
+    }
+
+    #[test]
+    fn run_shell_command_rejects_disallowed_profiles_and_invalid_commands_before_docker() {
+        let cancel = AtomicBool::new(false);
+        for profile in [Profile::Native, Profile::DockerHardened] {
+            let err = run_shell_command(
+                &sample_manifest(profile),
+                "echo ok",
+                Duration::from_secs(1),
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("docker-open or docker-offline"), "{err}");
+        }
+        for profile in [Profile::DockerOpen, Profile::DockerOffline] {
+            let manifest = sample_manifest(profile);
+            assert!(run_shell_command(&manifest, "", Duration::from_secs(1), &cancel)
+                .unwrap_err()
+                .to_string()
+                .contains("empty"));
+            assert!(run_shell_command(
+                &manifest,
+                &"x".repeat(MAX_SHELL_COMMAND_BYTES + 1),
+                Duration::from_secs(1),
+                &cancel
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("32 KiB"));
+            assert!(run_shell_command(&manifest, "echo\0hi", Duration::from_secs(1), &cancel)
+                .unwrap_err()
+                .to_string()
+                .contains("NUL"));
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let root_path = fs::canonicalize(root.path()).unwrap();
+        fs::set_permissions(&root_path, fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["checkout", "home", "cache", "broker"] {
+            let dir = root_path.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(root_path.join("cache/big"), vec![b'x'; 8192]).unwrap();
+        let mut budget_manifest = sample_manifest(Profile::DockerOffline);
+        budget_manifest.checkout = root_path.join("checkout");
+        budget_manifest.private_home = root_path.join("home");
+        budget_manifest.cache = root_path.join("cache");
+        budget_manifest.broker = root_path.join("broker");
+        budget_manifest.policy.as_mut().unwrap().disk_soft_limit_bytes = Some(4096);
+        let budget_err = run_shell_command(
+            &budget_manifest,
+            "echo ok",
+            Duration::from_secs(1),
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(budget_err.to_string().contains("soft ceiling"), "{budget_err}");
+    }
+
+    #[test]
+    fn build_shell_exec_command_uses_python_supervisor_and_fixed_container_env() {
+        let manifest = sample_manifest(Profile::DockerOffline);
+        let policy = manifest.policy.as_ref().unwrap();
+        let cmd = build_shell_exec_command(
+            policy,
+            manifest.container_id.as_deref().unwrap(),
+            "printf '%s' \"$OPENAI_API_KEY\" && echo '; rm -rf /'",
+        );
+        assert_eq!(cmd.get_program(), OsStr::new("docker"));
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "--host",
+                "unix:///nonexistent/doxa-test.sock",
+                "exec",
+                "-i",
+                "--workdir",
+                "/workspace",
+                "--env",
+                "HOME=/home/doxa",
+                "--env",
+                "TMPDIR=/work-cache/tmp",
+                "--env",
+                "PATH=/usr/local/bin:/usr/bin:/bin",
+                "--env",
+                "TERM=dumb",
+                &"b".repeat(64),
+                "/usr/bin/python3",
+                "-c",
+                CONTAINER_SHELL_SUPERVISOR,
+                "printf '%s' \"$OPENAI_API_KEY\" && echo '; rm -rf /'",
+            ]
+        );
+        let status = Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                "import sys; compile(sys.argv[1], '<supervisor>', 'exec')",
+                CONTAINER_SHELL_SUPERVISOR,
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn bounded_shell_runner_caps_streams_and_handles_timeout_cancel_and_leaked_fds() {
+        let cancel = AtomicBool::new(false);
+
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["--noprofile", "--norc", "-c", "printf 'out'; printf 'err' >&2; exit 7"]);
+        let res = execute_bounded_shell(cmd, Duration::from_secs(2), &cancel).unwrap();
+        assert_eq!(res.exit_code, Some(7));
+        assert!(!res.timed_out);
+        assert!(!res.cancelled);
+        assert!(!res.truncated);
+        assert_eq!(res.stdout, b"out");
+        assert_eq!(res.stderr, b"err");
+
+        let mut exact_cmd = Command::new("/usr/bin/python3");
+        exact_cmd.args([
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'a' * (512 * 1024))",
+        ]);
+        let exact = execute_bounded_shell(exact_cmd, Duration::from_secs(2), &cancel).unwrap();
+        assert_eq!(exact.stdout.len(), MAX_SHELL_STREAM_BYTES);
+        assert!(!exact.truncated);
+
+        let mut over_cmd = Command::new("/usr/bin/python3");
+        over_cmd.args([
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'a' * (512 * 1024 + 1)); sys.stderr.buffer.write(b'b' * (512 * 1024 + 9))",
+        ]);
+        let over = execute_bounded_shell(over_cmd, Duration::from_secs(2), &cancel).unwrap();
+        assert_eq!(over.exit_code, Some(0));
+        assert_eq!(over.stdout.len(), MAX_SHELL_STREAM_BYTES);
+        assert_eq!(over.stderr.len(), MAX_SHELL_STREAM_BYTES);
+        assert!(over.truncated);
+
+        let mut timeout_cmd = Command::new("/bin/bash");
+        timeout_cmd.args(["--noprofile", "--norc", "-c", "sleep 30 & wait"]);
+        let started = std::time::Instant::now();
+        let timed = execute_bounded_shell(timeout_cmd, Duration::from_millis(80), &cancel).unwrap();
+        assert!(timed.timed_out);
+        assert!(!timed.cancelled);
+        assert_eq!(timed.exit_code, None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let cancel_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = cancel_flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            trigger.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let mut cancel_cmd = Command::new("/bin/bash");
+        cancel_cmd.args(["--noprofile", "--norc", "-c", "sleep 30 & wait"]);
+        let started = std::time::Instant::now();
+        let cancelled = execute_bounded_shell(cancel_cmd, Duration::from_secs(5), &cancel_flag).unwrap();
+        assert!(cancelled.cancelled);
+        assert!(!cancelled.timed_out);
+        assert_eq!(cancelled.exit_code, None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let dir = tempfile::tempdir().unwrap();
+        let leak_pid = dir.path().join("leak.pid");
+        let mut leak_cmd = Command::new("/bin/bash");
+        leak_cmd.args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            &format!("printf 'done'; sleep 30 & printf '%s' \"$!\" > {}; exit 0", leak_pid.display()),
+        ]);
+        let started = std::time::Instant::now();
+        let leaked = execute_bounded_shell(leak_cmd, Duration::from_secs(5), &cancel).unwrap();
+        assert_eq!(leaked.exit_code, Some(0));
+        assert_eq!(leaked.stdout, b"done");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        if let Ok(raw) = std::fs::read_to_string(&leak_pid) {
+            if let Ok(pid) = raw.trim().parse::<i32>() {
+                unsafe { libc::kill(pid, libc::SIGKILL); }
+            }
+        }
+
+        let sup_pid = dir.path().join("sup.pid");
+        let sup_tmp = dir.path().join("sup.pid.tmp");
+        let local_supervisor =
+            CONTAINER_SHELL_SUPERVISOR.replace("\"/workspace\"", &format!("{:?}", dir.path()));
+        let sup_cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let sup_trigger = sup_cancel.clone();
+        let sup_wait = sup_pid.clone();
+        let waiter = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !sup_wait.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            sup_trigger.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let mut sup_cmd = Command::new("/usr/bin/python3");
+        sup_cmd.args([
+            "-c",
+            &local_supervisor,
+            &format!(
+                "trap '' TERM; printf '%s' \"$$\" > {} && mv {} {}; sleep 30",
+                sup_tmp.display(),
+                sup_tmp.display(),
+                sup_pid.display()
+            ),
+        ]);
+        let started = std::time::Instant::now();
+        let sup_res = execute_bounded_shell(sup_cmd, Duration::from_secs(5), &sup_cancel).unwrap();
+        waiter.join().unwrap();
+        assert!(sup_res.cancelled);
+        assert_eq!(sup_res.exit_code, None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let pid: i32 = std::fs::read_to_string(&sup_pid).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
 }
