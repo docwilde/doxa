@@ -196,10 +196,7 @@ impl App {
             }
             WorkerFrame::Telemetry { session_id, reply } => {
                 if let Some(status) = reply.get("status") {
-                    self.session_telemetry
-                        .entry(session_id.clone())
-                        .or_default()
-                        .update_status(status);
+                    self.update_session_status(&session_id, status);
                     self.sync_tasks(&session_id, status);
                     self.refresh_usage_info(&session_id);
                     true
@@ -273,7 +270,18 @@ impl App {
     }
 
     fn apply_daemon_frame_inner(&mut self, frame: &serde_json::Value) -> bool {
-        if let Some(changed)=self.apply_isolation_reply(frame){return changed;}
+        let previous_isolation = frame["session_id"]
+            .as_str()
+            .and_then(|id| self.session_isolation_profile(id))
+            .map(str::to_owned);
+        if let Some(changed) = self.apply_isolation_reply(frame) {
+            if changed {
+                if let Some(id) = frame["session_id"].as_str() {
+                    self.clear_grants_if_isolation_changed(id, previous_isolation.as_deref());
+                }
+            }
+            return changed;
+        }
         let Some(kind) = frame.get("type").and_then(|v| v.as_str()) else {
             return false;
         };
@@ -627,10 +635,7 @@ impl App {
                     self.session_efforts.remove(id);
                 }
                 self.update_pending_effort(id, frame);
-                self.session_telemetry
-                    .entry(id.to_owned())
-                    .or_default()
-                    .update_status(frame);
+                self.update_session_status(id, frame);
                 self.session_capabilities.insert(
                     id.to_owned(),
                     EngineCapabilities::from_session_controls(frame),
@@ -894,8 +899,10 @@ impl App {
                         true
                     }
                     "isolation_changed" => {
-                        if let Some(value)=super::isolation_controls::verified_status(&data["isolation"]){
-                            self.session_telemetry.entry(id.clone()).or_default().isolation=Some(value);
+                        let previous = self.session_isolation_profile(&id).map(str::to_owned);
+                        if let Some(value) = super::isolation_controls::verified_status(&data["isolation"]) {
+                            self.session_telemetry.entry(id.clone()).or_default().isolation = Some(value);
+                            self.clear_grants_if_isolation_changed(&id, previous.as_deref());
                         }
                         true
                     }
@@ -1116,9 +1123,10 @@ impl App {
                                 .iter()
                                 .any(|r| r.session_id == id && r.id == request.id)
                             {
-                                let auto_allow = request.can_grant_for_session()
-                                    && request.original_payload["tool_name"].as_str().is_some_and(|tool| {
-                                        self.permission_grants.contains(&(id.clone(), tool.to_owned()))
+                                let auto_allow = request
+                                    .session_grant_key()
+                                    .is_some_and(|key| {
+                                        self.permission_grants.contains(&(id.clone(), key))
                                     });
                                 if auto_allow && self.input_requests.len() < MAX_INPUT_REQUESTS {
                                     request.sending = true;
@@ -1132,6 +1140,7 @@ impl App {
                                     self.effort_picker = None;
                                     self.permission_picker = None;
                                     self.permission_confirm_dont_ask = false;
+                                    self.permission_confirm_native_auto = false;
                                     self.engine_picker = false;
                                     self.stop_confirmation = None;
                                     self.delete_confirmation = None;
@@ -1482,6 +1491,7 @@ impl App {
                     self.session_capabilities.remove(id);
                     self.session_catalogs.remove(id);
                     self.permission_modes.remove(id);
+                    self.permission_grants.retain(|(owner, _)| owner != id);
                     self.streaming_text.remove(id);
                     self.reasoning_streams.remove(id);
                     self.custom_names.remove(id);
@@ -1531,10 +1541,7 @@ impl App {
                 let Some(status) = frame.get("status") else {
                     return false;
                 };
-                self.session_telemetry
-                    .entry(id.to_owned())
-                    .or_default()
-                    .update_status(status);
+                self.update_session_status(id, status);
                 self.sync_tasks(id, status);
                 self.refresh_usage_info(id);
                 true
@@ -1548,10 +1555,7 @@ impl App {
                         .and_then(|v| v.as_str())
                         .or_else(|| frame.get("session_id").and_then(|v| v.as_str()));
                     if let Some(id) = id {
-                        self.session_telemetry
-                            .entry(id.to_owned())
-                            .or_default()
-                            .update_status(status);
+                        self.update_session_status(id, status);
                         self.sync_tasks(id, status);
                         self.refresh_usage_info(id);
                         let identity = self.session_identity.entry(id.to_owned()).or_default();
@@ -1644,14 +1648,14 @@ impl App {
                     .unwrap_or("");
                 let ok = frame.get("ok").and_then(|v| v.as_bool()) == Some(true);
                 let uncertain = frame.get("uncertain").and_then(|v| v.as_bool()) == Some(true);
-                let mut granted_tool = None;
+                let mut granted_key = None;
                 if let Some(request) = self
                     .input_requests
                     .iter_mut()
                     .find(|r| r.session_id == session && r.id == id)
                 {
-                    if ok && request.grant_on_success && request.can_grant_for_session() {
-                        granted_tool = request.original_payload["tool_name"].as_str().map(str::to_owned);
+                    if ok && request.grant_on_success {
+                        granted_key = request.session_grant_key();
                         request.grant_on_success = false;
                     }
                     // An AskUser answer stays on its final question until the
@@ -1661,8 +1665,8 @@ impl App {
                         request.sending = false;
                     }
                 }
-                if let Some(tool) = granted_tool {
-                    self.permission_grants.insert((session.to_owned(), tool));
+                if let Some(key) = granted_key {
+                    self.permission_grants.insert((session.to_owned(), key));
                 }
                 self.notice = if ok {
                     "Answer sent · awaiting resolution".into()
@@ -1803,6 +1807,28 @@ impl App {
                     .insert(id.to_owned(), safe_label(effort));
             } else if value.is_null() {
                 self.pending_effort_verifications.remove(id);
+            }
+        }
+    }
+
+    fn update_session_status(&mut self, id: &str, status: &serde_json::Value) {
+        let previous = self.session_isolation_profile(id).map(str::to_owned);
+        self.session_telemetry
+            .entry(id.to_owned())
+            .or_default()
+            .update_status(status);
+        self.clear_grants_if_isolation_changed(id, previous.as_deref());
+    }
+
+    fn clear_grants_if_isolation_changed(&mut self, id: &str, previous: Option<&str>) {
+        if self.session_isolation_profile(id) != previous {
+            self.permission_grants.retain(|(owner, _)| owner != id);
+            if self
+                .permission_picker
+                .as_ref()
+                .is_some_and(|(owner, _)| owner == id)
+            {
+                self.permission_confirm_native_auto = false;
             }
         }
     }

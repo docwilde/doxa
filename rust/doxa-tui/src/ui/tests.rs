@@ -1600,10 +1600,14 @@ for line in sys.stdin:
         app.apply_daemon_frame(&json!({"type":"hello", "session_id":"deepseek-1",
             "engine":"deepseek", "permission_mode":"default", "can_set_permission_mode":false}));
         app.groups[0].tabs = vec!["deepseek-1".into()];
-        assert!(!app.chips(0).iter().any(|(kind, _)| *kind == "permission"));
+        assert_eq!(app.chips(0).iter().find(|(kind, _)| *kind == "permission").unwrap().1, "default");
+        assert_eq!(
+            app.chip_hint_for("permission", 0),
+            "DeepSeek/GLM default · asks before writes, Bash, WebFetch, GitHub, peer and LORE calls"
+        );
         app.open_permission_picker();
         assert!(app.permission_picker.is_none());
-        assert!(app.notice.contains("no provider permission mode"));
+        assert_eq!(app.notice, "This DeepSeek/GLM session cannot change permission modes");
 
         app.apply_daemon_frame(&json!({"type":"hello", "session_id":"claude-1",
             "engine":"claude", "permission_mode":"plan", "running":false, "queued":0,
@@ -1622,6 +1626,111 @@ for line in sys.stdin:
         app.apply_daemon_frame(&json!({"type":"event", "session_id":"claude-1",
             "event":{"type":"permission_mode_changed", "data":{"mode":"acceptEdits"}}}));
         assert_eq!(app.permission_modes["claude-1"], "acceptEdits");
+    }
+
+    #[test]
+    fn vendor_permission_picker_switches_docker_directly_and_confirms_native_auto() {
+        for engine in ["deepseek", "glm"] {
+            assert!(permission_display_mode("default", Some(engine)));
+            assert!(permission_display_mode("auto", Some(engine)));
+            for invalid in ["dontAsk", "full-access", "plan", "on-request"] {
+                assert!(!permission_display_mode(invalid, Some(engine)));
+            }
+        }
+
+        let mut app = App::default();
+        app.size = Rect::new(0, 0, 100, 24);
+        for (id, engine, profile) in [
+            ("ds-open", "deepseek", "docker-open"),
+            ("glm-offline", "glm", "docker-offline"),
+        ] {
+            app.apply_daemon_frame(&json!({
+                "type":"hello", "session_id":id, "engine":engine,
+                "permission_mode":"default", "can_set_permission_mode":true,
+                "isolation":{"profile":profile,"state":"ready"}
+            }));
+            app.groups[0].tabs = vec![id.into()];
+            app.open_permission_picker();
+            assert_eq!(app.permission_picker, Some((id.into(), 0)));
+            let picker = painted_at(&app, 100, 24);
+            assert!(picker.contains("default") && picker.contains("auto"));
+            app.permission_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            app.permission_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(!app.permission_confirm_native_auto);
+            assert!(app.permission_picker.is_none());
+            assert_eq!(app.pending_permission_changes.pop(), Some((id.into(), "auto".into())));
+            assert!(app.apply_daemon_frame(&json!({
+                "type":"event", "session_id":id,
+                "event":{"type":"permission_mode_changed","data":{"mode":"auto"}}
+            })));
+            assert_eq!(
+                app.chip_hint_for("permission", 0),
+                "DeepSeek/GLM auto · sandboxed; session tools run without prompts (GitHub writes & MCP still ask)"
+            );
+            app.open_permission_picker();
+            assert_eq!(app.permission_picker, Some((id.into(), 1)));
+            app.permission_picker_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            app.permission_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(app.pending_permission_changes.pop(), Some((id.into(), "default".into())));
+        }
+
+        app.apply_daemon_frame(&json!({
+            "type":"hello", "session_id":"glm-native", "engine":"glm",
+            "permission_mode":"default", "can_set_permission_mode":true,
+            "isolation":{"profile":"native","state":"ready"}
+        }));
+        app.groups[0].tabs = vec!["glm-native".into()];
+        app.open_permission_picker();
+        app.permission_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.permission_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.permission_confirm_native_auto);
+        assert!(app.permission_picker.is_some());
+        assert!(app.pending_permission_changes.is_empty());
+        assert!(app.notice.contains("Native Auto runs without a sandbox"));
+
+        app.permission_picker_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert!(!app.permission_confirm_native_auto);
+        app.permission_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.permission_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.permission_confirm_native_auto);
+        app.permission_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.permission_confirm_native_auto);
+        assert!(app.permission_picker.is_none());
+
+        app.open_permission_picker();
+        app.permission_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.permission_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.permission_confirm_native_auto);
+        app.apply_daemon_frame(&json!({
+            "type":"event", "session_id":"glm-native",
+            "event":{"type":"needs_input","data":{
+                "id":"perm-1","kind":"permission","tool_name":"Bash",
+                "input_summary":"ls","require_full_review":false
+            }}
+        }));
+        assert!(!app.permission_confirm_native_auto);
+        assert!(app.permission_picker.is_none());
+        app.apply_daemon_frame(&json!({
+            "type":"event", "session_id":"glm-native",
+            "event":{"type":"needs_input_resolved","data":{"id":"perm-1"}}
+        }));
+
+        app.open_permission_picker();
+        app.permission_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.permission_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.permission_confirm_native_auto);
+        app.permission_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.permission_confirm_native_auto);
+        assert!(app.permission_picker.is_none());
+        assert_eq!(app.pending_permission_changes.pop(), Some(("glm-native".into(), "auto".into())));
+        assert!(app.apply_daemon_frame(&json!({
+            "type":"event", "session_id":"glm-native",
+            "event":{"type":"permission_mode_changed","data":{"mode":"auto"}}
+        })));
+        assert_eq!(
+            app.chip_hint_for("permission", 0),
+            "DeepSeek/GLM auto (no sandbox) · host writes, Bash, WebFetch & GitHub run without prompts"
+        );
     }
 
     #[test]
@@ -2050,6 +2159,157 @@ for line in sys.stdin:
             app.apply_daemon_frame(&request("second"));
             assert!(app.pending_answers.is_empty(), "stale grant must not auto-approve {tool}");
         }
+    }
+
+    #[test]
+    fn session_grant_key_scopes_vendor_tools_and_clears_on_isolation_change() {
+        let mut app = App::default();
+        app.rail_visible = false;
+        app.handle(Event::Resize(100, 30));
+        app.apply_daemon_frame(&json!({
+            "type":"hello","session_id":"ds-1","engine":"deepseek","cwd":"/fixture",
+            "isolation":{"profile":"docker-open","state":"ready"}
+        }));
+        app.apply_daemon_frame(&json!({
+            "type":"hello","session_id":"other","engine":"glm","cwd":"/fixture",
+            "isolation":{"profile":"docker-open","state":"ready"}
+        }));
+        app.groups[0].tabs = vec!["ds-1".into(), "other".into()];
+
+        let perm = |session: &str, id: &str, data: serde_json::Value| json!({
+            "type":"event","session_id":session,
+            "event":{"type":"needs_input","data":data_with_id(id, data)}
+        });
+        fn data_with_id(id: &str, mut data: serde_json::Value) -> serde_json::Value {
+            data["id"] = json!(id);
+            data["kind"] = json!("permission");
+            data["require_full_review"] = json!(false);
+            data
+        }
+
+        // Scoped Bash grant_key grants and auto-allows only matching grant_key.
+        app.apply_daemon_frame(&perm("ds-1", "bash-1", json!({
+            "tool_name":"Bash","grant_key":"bash:cargo test","input_summary":"cargo test"
+        })));
+        assert_eq!(
+            app.input_requests[0].session_grant_key().as_deref(),
+            Some("bash:cargo test")
+        );
+        app.handle(Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
+        assert_eq!(app.pending_answers.pop().unwrap().2["scope"], "session");
+        app.apply_daemon_frame(&json!({"type":"answer_reply","session_id":"ds-1","request_id":"bash-1","ok":true}));
+        assert!(app.permission_grants.contains(&("ds-1".into(), "bash:cargo test".into())));
+        app.apply_daemon_frame(&json!({"type":"event","session_id":"ds-1","event":{"type":"needs_input_resolved","data":{"id":"bash-1"}}}));
+
+        app.apply_daemon_frame(&perm("ds-1", "bash-2", json!({
+            "tool_name":"Bash","grant_key":"bash:cargo test","input_summary":"cargo test --all"
+        })));
+        assert_eq!(app.pending_answers.pop().map(|(_, id, ans)| (id, ans["decision"].clone())), Some(("bash-2".into(), json!("allow"))));
+        app.apply_daemon_frame(&json!({"type":"event","session_id":"ds-1","event":{"type":"needs_input_resolved","data":{"id":"bash-2"}}}));
+
+        app.apply_daemon_frame(&perm("ds-1", "bash-3", json!({
+            "tool_name":"Bash","grant_key":"bash:rm -rf","input_summary":"rm -rf build"
+        })));
+        assert!(app.pending_answers.is_empty());
+        app.apply_daemon_frame(&json!({"type":"event","session_id":"ds-1","event":{"type":"needs_input_resolved","data":{"id":"bash-3"}}}));
+
+        // Scoped WebFetch grant_key grants and auto-allows matching domain/key.
+        app.apply_daemon_frame(&perm("ds-1", "wf-1", json!({
+            "tool_name":"WebFetch","grant_key":"webfetch:docs.rs","input_summary":"https://docs.rs/serde"
+        })));
+        assert_eq!(
+            app.input_requests[0].session_grant_key().as_deref(),
+            Some("webfetch:docs.rs")
+        );
+        app.handle(Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
+        app.pending_answers.clear();
+        app.apply_daemon_frame(&json!({"type":"answer_reply","session_id":"ds-1","request_id":"wf-1","ok":true}));
+        assert!(app.permission_grants.contains(&("ds-1".into(), "webfetch:docs.rs".into())));
+        app.apply_daemon_frame(&json!({"type":"event","session_id":"ds-1","event":{"type":"needs_input_resolved","data":{"id":"wf-1"}}}));
+
+        app.apply_daemon_frame(&perm("ds-1", "wf-2", json!({
+            "tool_name":"WebFetch","grant_key":"webfetch:docs.rs","input_summary":"https://docs.rs/tokio"
+        })));
+        assert_eq!(app.pending_answers.pop().map(|(_, id, ans)| (id, ans["decision"].clone())), Some(("wf-2".into(), json!("allow"))));
+        app.apply_daemon_frame(&json!({"type":"event","session_id":"ds-1","event":{"type":"needs_input_resolved","data":{"id":"wf-2"}}}));
+
+        // allow_session_grant: false blocks session grant and auto-allow even with grant_key.
+        app.permission_grants.insert(("ds-1".into(), "github:write".into()));
+        app.permission_grants.insert(("ds-1".into(), "mcp:ext:search".into()));
+        for (req_id, tool, key) in [
+            ("gh-write", "GitHub", "github:write"),
+            ("mcp-ext", "mcp__ext__search", "mcp:ext:search"),
+        ] {
+            app.apply_daemon_frame(&perm("ds-1", req_id, json!({
+                "tool_name":tool,"grant_key":key,"allow_session_grant":false,"input_summary":"payload"
+            })));
+            assert!(app.pending_answers.is_empty(), "{req_id} must not auto-allow");
+            assert_eq!(app.input_requests[0].session_grant_key(), None);
+            assert!(!app.input_requests[0].can_grant_for_session());
+            assert!(!input_request_body(&app.input_requests[0], 90).0.contains("Always approve"));
+            app.handle(Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
+            assert!(app.pending_answers.is_empty(), "{req_id} must stay one-shot");
+            app.apply_daemon_frame(&json!({"type":"event","session_id":"ds-1","event":{"type":"needs_input_resolved","data":{"id":req_id}}}));
+        }
+
+        // Empty or oversized (> 512 chars) grant_key is rejected for non-peer/LORE tools.
+        for bad_key in [String::new(), "k".repeat(513)] {
+            app.apply_daemon_frame(&perm("ds-1", "bad-key", json!({
+                "tool_name":"Bash","grant_key":bad_key,"input_summary":"echo hi"
+            })));
+            assert_eq!(app.input_requests[0].session_grant_key(), None);
+            app.apply_daemon_frame(&json!({"type":"event","session_id":"ds-1","event":{"type":"needs_input_resolved","data":{"id":"bad-key"}}}));
+        }
+
+        // Unchanged profile or missing isolation in telemetry_status keeps grants.
+        app.permission_grants.insert(("other".into(), "bash:cargo test".into()));
+        app.apply_daemon_frame(&json!({
+            "type":"telemetry_status","session_id":"ds-1","status":{"ctx_tokens":100}
+        }));
+        app.apply_daemon_frame(&json!({
+            "type":"telemetry_status","session_id":"ds-1",
+            "status":{"isolation":{"profile":"docker-open","state":"ready"}}
+        }));
+        assert!(app.permission_grants.contains(&("ds-1".into(), "bash:cargo test".into())));
+
+        // isolation_changed clears only the transitioned session's grants.
+        app.apply_daemon_frame(&json!({
+            "type":"event","session_id":"ds-1",
+            "event":{"type":"isolation_changed","data":{"isolation":{"profile":"docker-offline","state":"ready"}}}
+        }));
+        assert!(!app.permission_grants.iter().any(|(owner, _)| owner == "ds-1"));
+        assert!(app.permission_grants.contains(&("other".into(), "bash:cargo test".into())));
+
+        // status.isolation transition in reply / set_isolation_reply also clears grants.
+        app.permission_grants.insert(("ds-1".into(), "bash:cargo test".into()));
+        app.apply_daemon_frame(&json!({
+            "type":"reply","session_id":"ds-1","ok":true,
+            "status":{"session_id":"ds-1","isolation":{"profile":"native","state":"ready"}}
+        }));
+        assert!(!app.permission_grants.iter().any(|(owner, _)| owner == "ds-1"));
+        assert!(app.permission_grants.contains(&("other".into(), "bash:cargo test".into())));
+
+        app.permission_grants.insert(("ds-1".into(), "webfetch:docs.rs".into()));
+        app.apply_daemon_frame(&json!({
+            "type":"set_isolation_reply","session_id":"ds-1","ok":true,
+            "isolation":{"profile":"docker-open","state":"ready"}
+        }));
+        assert!(!app.permission_grants.iter().any(|(owner, _)| owner == "ds-1"));
+        assert!(app.permission_grants.contains(&("other".into(), "bash:cargo test".into())));
+
+        // Non-permission requests ignore grant_key; peer/LORE retain fallback when grant_key is absent.
+        let spawn = InputRequest::from_event("ds-1", &json!({
+            "id":"sp-1","kind":"spawn","title":"Spawn","body":"Child","task":"Inspect","grant_key":"spawn:child"
+        })).unwrap();
+        assert_eq!(spawn.session_grant_key(), None);
+        let peer = InputRequest::from_event("ds-1", &json!({
+            "id":"pr-1","kind":"permission","tool_name":doxa_engines::peer_tools::SEND,"input_summary":"{}"
+        })).unwrap();
+        assert_eq!(peer.session_grant_key().as_deref(), Some(doxa_engines::peer_tools::SEND));
+        let lore = InputRequest::from_event("ds-1", &json!({
+            "id":"lr-1","kind":"permission","tool_name":"lore_remember","input_summary":"{}"
+        })).unwrap();
+        assert_eq!(lore.session_grant_key().as_deref(), Some("lore_remember"));
     }
 
     #[test]

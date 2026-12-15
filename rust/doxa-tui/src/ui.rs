@@ -270,10 +270,16 @@ const ROUTER_PERMISSION_CHOICES: [(&str,&str);2] = [
     ("auto","Native worker Auto · separate from automatic model routing"),
 ];
 
+const VENDOR_PERMISSION_CHOICES: [(&str, &str); 2] = [
+    ("default", "Ask before edits, Bash, WebFetch, GitHub, peer and LORE calls"),
+    ("auto", "Auto · run session tools inside active isolation without prompts"),
+];
+
 fn permission_choices(engine: Option<&str>) -> &'static [(&'static str, &'static str)] {
     match engine {
         Some("codex") => &CODEX_PERMISSION_CHOICES,
         Some("router") => &ROUTER_PERMISSION_CHOICES,
+        Some("deepseek" | "glm") => &VENDOR_PERMISSION_CHOICES,
         _ => &CLAUDE_PERMISSION_CHOICES,
     }
 }
@@ -286,7 +292,7 @@ fn permission_index(mode: &str, engine: Option<&str>) -> Option<usize> {
 
 fn permission_display_mode(mode: &str, engine: Option<&str>) -> bool {
     match engine {
-        Some("claude" | "router") => permission_index(mode, engine).is_some(),
+        Some("claude" | "router" | "deepseek" | "glm") => permission_index(mode, engine).is_some(),
         Some("codex") => matches!(mode, "on-request" | "auto" | "full-access" | "never"),
         _ => false,
     }
@@ -1155,18 +1161,47 @@ impl InputRequest {
 
     fn choice_count(&self) -> usize { if self.can_grant_for_session() { 3 } else { 2 } }
 
-    fn can_grant_for_session(&self) -> bool {
-        if self.kind != "permission" {
-            return false;
+    /// Return the session-grant key for this permission request, or `None` when
+    /// one-time review is mandatory.
+    pub(super) fn session_grant_key(&self) -> Option<String> {
+        if self.kind != "permission"
+            || self.original_payload.get("allow_session_grant")
+                == Some(&serde_json::Value::Bool(false))
+        {
+            return None;
         }
-        matches!(self.original_payload["tool_name"].as_str(),
-            Some(doxa_engines::peer_tools::LIST | doxa_engines::peer_tools::SEND |
-                 doxa_engines::peer_tools::HISTORY |
-                 "mcp__doxa__lore_belief_search" | "mcp__doxa__lore_belief_show" |
-                 "mcp__doxa__lore_belief_neighbours" | "mcp__doxa__lore_memory_list" |
-                 "mcp__doxa__lore_session_search" | "mcp__doxa__lore_remember" |
-                 "lore_belief_search" | "lore_belief_show" | "lore_belief_neighbours" |
-                 "lore_memory_list" | "lore_session_search" | "lore_remember"))
+        if let Some(key) = self
+            .original_payload
+            .get("grant_key")
+            .and_then(serde_json::Value::as_str)
+            .filter(|key| !key.is_empty() && key.chars().count() <= 512 && key.len() <= 2048)
+        {
+            return Some(key.to_owned());
+        }
+        match self.original_payload["tool_name"].as_str() {
+            Some(
+                tool @ (doxa_engines::peer_tools::LIST
+                | doxa_engines::peer_tools::SEND
+                | doxa_engines::peer_tools::HISTORY
+                | "mcp__doxa__lore_belief_search"
+                | "mcp__doxa__lore_belief_show"
+                | "mcp__doxa__lore_belief_neighbours"
+                | "mcp__doxa__lore_memory_list"
+                | "mcp__doxa__lore_session_search"
+                | "mcp__doxa__lore_remember"
+                | "lore_belief_search"
+                | "lore_belief_show"
+                | "lore_belief_neighbours"
+                | "lore_memory_list"
+                | "lore_session_search"
+                | "lore_remember"),
+            ) => Some(tool.to_owned()),
+            _ => None,
+        }
+    }
+
+    fn can_grant_for_session(&self) -> bool {
+        self.session_grant_key().is_some()
     }
 
     fn option_count(&self) -> usize {
@@ -1785,6 +1820,7 @@ pub struct App {
     spinner_frame: usize,
     permission_picker: Option<(String, usize)>,
     permission_confirm_dont_ask: bool,
+    permission_confirm_native_auto: bool,
     pending_permission_changes: Vec<(String, String)>,
     stop_confirmation: Option<String>,
     pending_stops: Vec<String>,
@@ -1952,6 +1988,27 @@ impl App {
             .is_some_and(crate::remote_client::valid_target)
     }
     fn active_remote(&self) -> bool { self.pane_remote(self.active_group) }
+
+    pub(super) fn session_isolation_profile(&self, id: &str) -> Option<&str> {
+        self.session_telemetry
+            .get(id)
+            .and_then(|telemetry| telemetry.isolation.as_ref())
+            .and_then(|isolation| isolation["profile"].as_str())
+    }
+
+    pub(super) fn is_docker_isolated(&self, id: &str) -> bool {
+        self.session_telemetry
+            .get(id)
+            .and_then(|telemetry| telemetry.isolation.as_ref())
+            .is_some_and(|isolation| {
+                isolation["profile"]
+                    .as_str()
+                    .is_some_and(|profile| {
+                        matches!(profile, "docker-open" | "docker-offline" | "docker-hardened")
+                    })
+                    && !matches!(isolation["state"].as_str(), Some("failed" | "unavailable"))
+            })
+    }
 }
 
 impl Default for App {
@@ -2110,6 +2167,7 @@ impl Default for App {
             spinner_frame: 0,
             permission_picker: None,
             permission_confirm_dont_ask: false,
+            permission_confirm_native_auto: false,
             pending_permission_changes: Vec::new(),
             stop_confirmation: None,
             pending_stops: Vec::new(),

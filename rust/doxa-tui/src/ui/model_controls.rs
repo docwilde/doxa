@@ -234,7 +234,7 @@ impl App {
             self.notice = match self.session_identity.get(&id).and_then(|identity| identity.0.as_deref()) {
                 Some("codex") => "This Codex transport cannot change permission modes".into(),
                 Some("deepseek" | "glm") =>
-                    "API vendors have no provider permission mode; DOXA asks for peer and LORE tool calls".into(),
+                    "This DeepSeek/GLM session cannot change permission modes".into(),
                 Some("router") => "This router has no configured CLI permission surface".into(),
                 _ => "This session cannot change permission modes".into(),
             };
@@ -248,6 +248,7 @@ impl App {
             .unwrap_or(0);
         self.permission_picker = Some((id, selected));
         self.permission_confirm_dont_ask = false;
+        self.permission_confirm_native_auto = false;
     }
 
     pub(super) fn select_permission_mode(&mut self) {
@@ -292,11 +293,25 @@ impl App {
                 "dontAsk denies unapproved calls silently; press Enter again to confirm".into();
             return;
         }
+        if matches!(engine, Some("deepseek" | "glm"))
+            && mode == "auto"
+            && !self.is_docker_isolated(id)
+            && self
+                .permission_modes
+                .get(id)
+                .is_none_or(|current| current != mode)
+            && !self.permission_confirm_native_auto
+        {
+            self.permission_confirm_native_auto = true;
+            self.notice = "Native Auto runs without a sandbox (edits, Bash, WebFetch, GitHub run without prompts); press Enter again to confirm".into();
+            return;
+        }
         self.pending_permission_changes
             .push((id.clone(), mode.to_owned()));
         self.notice = format!("Requesting permission mode · {mode}");
         self.permission_picker = None;
         self.permission_confirm_dont_ask = false;
+        self.permission_confirm_native_auto = false;
     }
 
     pub(super) fn permission_picker_key(&mut self, key: KeyEvent) -> bool {
@@ -304,11 +319,13 @@ impl App {
             KeyCode::Esc => {
                 self.permission_picker = None;
                 self.permission_confirm_dont_ask = false;
+                self.permission_confirm_native_auto = false;
             }
             KeyCode::Up => {
                 if let Some((_, selected)) = &mut self.permission_picker {
                     *selected = selected.saturating_sub(1);
                     self.permission_confirm_dont_ask = false;
+                    self.permission_confirm_native_auto = false;
                 }
             }
             KeyCode::Down => {
@@ -318,6 +335,7 @@ impl App {
                 if let Some((_, selected)) = &mut self.permission_picker {
                     *selected = (*selected + 1).min(count.saturating_sub(1));
                     self.permission_confirm_dont_ask = false;
+                    self.permission_confirm_native_auto = false;
                 }
             }
             KeyCode::Enter => self.select_permission_mode(),

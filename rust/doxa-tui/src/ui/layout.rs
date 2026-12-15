@@ -173,14 +173,29 @@ impl App {
     pub(super) fn chip_hint_for(&self, kind: &str, group: usize) -> String {
         if kind=="isolation" { return self.isolation_hint(group); }
         let id = self.groups.get(group).and_then(PaneGroup::active_id);
-        if kind == "permission"
-            && id.and_then(|id| self.session_identity.get(id))
-                .and_then(|identity| identity.0.as_deref()) == Some("codex") {
-            let policy = id.and_then(|id| self.permission_modes.get(id)).map(String::as_str).unwrap_or("?");
-            match policy {
-                "auto" => "Codex auto · no provider approval prompts; sandbox enforced. DOXA tools still use their own review.".into(),
-                "full-access" => "Codex full access · no provider approval prompts or sandbox. DOXA tools still use their own review.".into(),
-                _ => format!("Codex {policy} · provider approval requests appear here. Click to change for the next turn."),
+        if kind == "permission" {
+            let engine = id
+                .and_then(|id| self.session_identity.get(id))
+                .and_then(|identity| identity.0.as_deref());
+            let policy = id
+                .and_then(|id| self.permission_modes.get(id))
+                .map(String::as_str)
+                .unwrap_or("?");
+            match engine {
+                Some("codex") => match policy {
+                    "auto" => "Codex auto · no provider approval prompts; sandbox enforced. DOXA tools still use their own review.".into(),
+                    "full-access" => "Codex full access · no provider approval prompts or sandbox. DOXA tools still use their own review.".into(),
+                    _ => format!("Codex {policy} · provider approval requests appear here. Click to change for the next turn."),
+                },
+                Some("deepseek" | "glm") => match policy {
+                    "default" => "DeepSeek/GLM default · asks before writes, Bash, WebFetch, GitHub, peer and LORE calls".into(),
+                    "auto" if id.is_some_and(|id| self.is_docker_isolated(id)) => {
+                        "DeepSeek/GLM auto · sandboxed; session tools run without prompts (GitHub writes & MCP still ask)".into()
+                    }
+                    "auto" => "DeepSeek/GLM auto (no sandbox) · host writes, Bash, WebFetch & GitHub run without prompts".into(),
+                    _ => chip_hint(kind).to_owned(),
+                },
+                _ => chip_hint(kind).to_owned(),
             }
         } else {
             chip_hint(kind).to_owned()
