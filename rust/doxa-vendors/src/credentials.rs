@@ -330,6 +330,55 @@ pub fn redact(text: &str) -> io::Result<String> {
     Ok(known_keys()?.iter().fold(text.to_owned(), |text, key| text.replace(key, "***")))
 }
 
+/// Scrub raw, URL-encoded, base64, and hex forms of saved/inherited credentials.
+/// Used at untrusted tool output boundaries (Bash, Read, WebFetch, GitHub).
+pub fn redact_encoded(text: &str) -> io::Result<String> {
+    let mut keys = known_keys()?;
+    let encoded: Vec<String> = keys
+        .iter()
+        .filter(|key| key.len() >= 8)
+        .flat_map(|key| {
+            let bytes = key.as_bytes();
+            let b64_std = encode_base64(bytes, false, true);
+            let b64_nopad = encode_base64(bytes, false, false);
+            let b64_url = encode_base64(bytes, true, false);
+            let hex_lower: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let hex_upper = hex_lower.to_ascii_uppercase();
+            [b64_std, b64_nopad, b64_url, hex_lower, hex_upper]
+        })
+        .collect();
+    keys.extend(encoded);
+    keys.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    keys.dedup();
+    Ok(keys.iter().fold(text.to_owned(), |acc, key| acc.replace(key, "***")))
+}
+
+fn encode_base64(bytes: &[u8], url_safe: bool, pad: bool) -> String {
+    const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let alphabet = if url_safe { URL } else { STD };
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(alphabet[((n >> 18) & 0x3f) as usize] as char);
+        out.push(alphabet[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(alphabet[((n >> 6) & 0x3f) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(alphabet[(n & 0x3f) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Scrub all saved/inherited credentials from untrusted structured responses.
 /// Reflections in object keys are rejected rather than changing key identity.
 pub fn redact_json(value: &mut Value) -> io::Result<()> {

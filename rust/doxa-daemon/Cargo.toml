@@ -20,6 +20,7 @@ doxa-lore = { path = "../doxa-lore" }
 doxa-transcript = { path = "../doxa-transcript" }
 doxa-claude = { path = "../doxa-claude" }
 doxa-vendors = { path = "../doxa-vendors" }
+doxa-agent-tools = { path = "../doxa-agent-tools" }
 doxa-peers = { path = "../doxa-peers" }
 doxa-worktrees = { path = "../doxa-worktrees" }
 libc = "0.2"

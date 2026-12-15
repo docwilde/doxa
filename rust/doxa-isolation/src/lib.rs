@@ -895,3 +895,25 @@ pub fn isolate_command(command: Command, provider: &str) -> io::Result<Command> 
     }
     Ok(isolated)
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellExecOutput {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// Run one bash command inside an active Docker session container (`docker-open`
+/// or `docker-offline`), verifying disk budget and container inspection first.
+pub fn run_shell_command(
+    manifest: &Manifest,
+    command: &str,
+    timeout: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<ShellExecOutput> {
+    let _ = (manifest, command, timeout, cancel);
+    Err(error("container shell runner is unimplemented"))
+}

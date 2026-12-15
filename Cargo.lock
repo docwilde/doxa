@@ -452,6 +452,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "doxa-agent-tools"
+version = "2.0.0-beta.103"
+dependencies = [
+ "base64 0.22.1",
+ "doxa-isolation",
+ "doxa-vendors",
+ "futures-util",
+ "libc",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "doxa-claude"
 version = "2.0.0-beta.103"
 dependencies = [
@@ -499,6 +517,7 @@ dependencies = [
 name = "doxa-daemon"
 version = "2.0.0-beta.103"
 dependencies = [
+ "doxa-agent-tools",
  "doxa-claude",
  "doxa-engines",
  "doxa-fleet",
