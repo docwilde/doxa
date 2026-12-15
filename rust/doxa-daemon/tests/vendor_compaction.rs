@@ -145,7 +145,7 @@ fn long_vendor_resume_sends_complete_saved_history_on_first_request() {
             .env("PATH","/usr/bin:/bin").env("TMPDIR",root).env("HOME",root.join("home")).env("DOXA_HOME",root.join("doxa"))
             .env("LORE_ROOT",root.join("lore")).env("LORE_PROJECTS_DIR",root.join("projects"))
             .env("LORE_SKILLS_DIR",root.join("skills")).env("LORE_DISABLE_SYNC","1").env("LORE_DISABLE_REVIEW","1")
-            .env("DOXA_LORE","0").env(key,"local-fixture-key")
+            .env("DOXA_LORE","0").env("DOXA_VENDOR_TOOLS","none").env(key,"local-fixture-key")
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap());
         let registry = root.join("registry/vendor-resume.json");
         wait(|| {
