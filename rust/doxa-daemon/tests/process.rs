@@ -2653,11 +2653,30 @@ echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"done"}}}
         runtime: &Path,
         vendor: &str,
         endpoint: &str,
-        _lore: &Path,
+        lore: &Path,
         resume: bool,
         tools: bool,
     ) -> Process {
-        let mut child = daemon_command()
+        start_vendor_toolset(
+            runtime,
+            vendor,
+            endpoint,
+            lore,
+            resume,
+            if tools { Some("workspace-read") } else { None },
+        )
+    }
+
+    fn start_vendor_toolset(
+        runtime: &Path,
+        vendor: &str,
+        endpoint: &str,
+        _lore: &Path,
+        resume: bool,
+        toolset: Option<&str>,
+    ) -> Process {
+        let mut command = daemon_command();
+        command
             .args([
                 "--runtime-dir",
                 runtime.to_str().unwrap(),
@@ -2679,12 +2698,18 @@ echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"done"}}}
             .env_remove("DOXA_LORE")
             .env("DOXA_AGENT_PEER_SEND", "1")
             .env_remove("DOXA_PEER_INBOUND_TURNS")
-            .env("DOXA_VENDOR_TOOLS", if tools { "workspace-read" } else { "" })
             .env("DOXA_HOME", runtime.join("home"))
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        match toolset {
+            Some(value) => {
+                command.env("DOXA_VENDOR_TOOLS", value);
+            }
+            None => {
+                command.env_remove("DOXA_VENDOR_TOOLS");
+            }
+        }
+        let mut child = command.spawn().unwrap();
         let registry = runtime.join("registry/vendor-session.json");
         wait_until(|| {
             if registry.exists() { return true; }
@@ -2748,7 +2773,14 @@ echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"done"}}}
             let dir = tempfile::tempdir().unwrap();
             let lore = Path::new("python3");
             let (endpoint, server) = fake_vendor(2, "sk-ownedCanonicalFixtureSecret1234567890 answer");
-            let mut process = start_vendor(dir.path(), vendor, &endpoint, &lore);
+            let mut process = start_vendor_toolset(
+                dir.path(),
+                vendor,
+                &endpoint,
+                &lore,
+                false,
+                Some("none"),
+            );
             assert_eq!(process.entry()["engine"], vendor);
             let (mut reader, mut socket) = process.connect();
             let hello = receive(&mut reader);
@@ -2917,6 +2949,151 @@ echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"done"}}}
         let saved: Value = serde_json::from_slice(&fs::read(native_transcript(dir.path(), "vendor-session.messages.json")).unwrap()).unwrap();
         assert_eq!(saved["messages"].as_array().unwrap().len(), 2);
         assert_eq!(saved["messages"][1]["content"], "Final answer");
+    }
+
+    #[test]
+    fn deepseek_default_coding_tools_and_auto_mode_work_across_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let lore = Path::new("python3");
+        let turn1 = "data: {\"model\":\"deepseek-chat\",\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{\"content\":\"default mode ok\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n";
+        let peer_call = "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-peer\",\"function\":{\"name\":\"mcp__doxa__peer_list\",\"arguments\":\"{}\"}}]}}]}\n\ndata: [DONE]\n\n";
+        let turn2_done = "data: {\"model\":\"deepseek-chat\",\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{\"content\":\"auto tool ok\"}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}}\n\ndata: [DONE]\n\n";
+        let (endpoint, server) = fake_vendor_frames(vec![
+            turn1.into(),
+            peer_call.into(),
+            turn2_done.into(),
+        ]);
+        let mut process =
+            start_vendor_toolset(dir.path(), "deepseek", &endpoint, &lore, false, None);
+        #[cfg(target_os = "linux")]
+        if unsafe { libc::geteuid() != 0 } {
+            let err = fs::read(format!("/proc/{}/environ", process.child.id())).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        let (mut reader, mut socket) = process.connect();
+        let hello = receive(&mut reader);
+        assert_eq!(hello["permission_mode"], "default");
+        assert_eq!(hello["can_set_permission_mode"], true);
+        send(&mut socket, json!({"type":"attach","cursor":null}));
+
+        send(&mut socket, json!({"type":"prompt","id":1,"text":"list available tools"}));
+        assert_eq!(receive(&mut reader)["ok"], true);
+        let started1 = receive(&mut reader);
+        assert_eq!(started1["event"]["type"], "turn_started");
+        loop {
+            let frame = receive(&mut reader);
+            if frame["event"]["type"] == "turn_done" {
+                assert_eq!(frame["event"]["data"]["is_error"], false);
+                break;
+            }
+        }
+
+        send(
+            &mut socket,
+            json!({"type":"call","id":2,"method":"set_permission_mode","params":{"mode":"plan"}}),
+        );
+        let invalid = receive(&mut reader);
+        assert_eq!(invalid["ok"], false);
+
+        send(
+            &mut socket,
+            json!({"type":"call","id":3,"method":"set_permission_mode","params":{"mode":"auto"}}),
+        );
+        let mut saw_mode_changed = false;
+        let mut saw_mode_reply = false;
+        while !(saw_mode_changed && saw_mode_reply) {
+            let frame = receive(&mut reader);
+            if frame["id"] == 3 {
+                assert_eq!(frame["ok"], true);
+                assert_eq!(frame["mode"], "auto");
+                assert_eq!(frame["verified"], true);
+                saw_mode_reply = true;
+            } else if frame["event"]["type"] == "permission_mode_changed" {
+                assert_eq!(frame["event"]["data"]["mode"], "auto");
+                saw_mode_changed = true;
+            }
+        }
+
+        send(&mut socket, json!({"type":"call","id":4,"method":"status","params":{}}));
+        let state = receive(&mut reader);
+        assert_eq!(state["ok"], true);
+        assert_eq!(state["status"]["permission_mode"], "auto");
+        assert_eq!(state["status"]["can_set_permission_mode"], true);
+
+        send(&mut socket, json!({"type":"prompt","id":5,"text":"check peers"}));
+        assert_eq!(receive(&mut reader)["ok"], true);
+        let started2 = receive(&mut reader);
+        assert_eq!(started2["event"]["type"], "turn_started");
+        let mut saw_peer_call = false;
+        let mut saw_peer_result = false;
+        let mut turn2_text = String::new();
+        loop {
+            let frame = receive(&mut reader);
+            match frame["event"]["type"].as_str() {
+                Some("needs_input") => panic!("peer_list in auto mode must not require approval: {frame}"),
+                Some("tool_call") => {
+                    assert_eq!(frame["event"]["data"]["name"], "mcp__doxa__peer_list");
+                    saw_peer_call = true;
+                }
+                Some("tool_result") => {
+                    assert_eq!(frame["event"]["data"]["name"], "mcp__doxa__peer_list");
+                    assert_eq!(frame["event"]["data"]["is_error"], false);
+                    saw_peer_result = true;
+                }
+                Some("text_delta") => {
+                    turn2_text.push_str(frame["event"]["data"]["text"].as_str().unwrap());
+                }
+                Some("turn_done") => {
+                    assert_eq!(frame["event"]["data"]["is_error"], false);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_peer_call && saw_peer_result);
+        assert_eq!(turn2_text, "auto tool ok");
+
+        send(&mut socket, json!({"type":"call","id":6,"method":"stop","params":{}}));
+        assert_eq!(receive(&mut reader)["ok"], true);
+        wait_until(|| process.exited());
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        let advertised: std::collections::BTreeSet<&str> = requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        for expected in [
+            "Read",
+            "Write",
+            "Edit",
+            "Glob",
+            "Grep",
+            "Bash",
+            "WebFetch",
+            "GitHub",
+            "mcp__doxa__peer_list",
+            "mcp__doxa__peer_history",
+            "mcp__doxa__peer_send",
+            "lore_remember",
+            "lore_memory_list",
+            "lore_session_search",
+            "lore_belief_search",
+            "lore_belief_show",
+            "lore_belief_neighbours",
+        ] {
+            assert!(advertised.contains(expected), "missing default tool {expected}: {advertised:?}");
+        }
+        assert!(!advertised.contains("workspace_read"));
+        let sys1 = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(sys1.contains("isolation=native"));
+        assert!(sys1.contains("permission_mode=default"));
+        assert!(sys1.contains("supersedes any earlier turn claims"));
+        let sys2 = requests[1]["messages"][0]["content"].as_str().unwrap();
+        assert!(sys2.contains("isolation=native"));
+        assert!(sys2.contains("permission_mode=auto"));
     }
 
     #[test]

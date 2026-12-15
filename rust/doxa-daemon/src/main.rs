@@ -731,6 +731,15 @@ fn run() -> io::Result<()> {
     // Codex exec tools receive only this native parent runtime; the helper
     // verifies the scoped registry and live daemon handshake before delegation.
     env::set_var("DOXA_MCP_RUNTIME", &options.runtime);
+    #[cfg(target_os = "linux")]
+    if matches!(options.engine, Engine::DeepSeek | Engine::Glm | Engine::Router)
+        && profile != doxa_isolation::Profile::DockerHardened
+    {
+        // Prevent non-hardened child processes (e.g. Bash) from reading /proc/$PPID/environ or ptrace-attaching.
+        unsafe {
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+    }
     let mut codex_host = None;
     let mut claude_host = None;
     let mut antigravity_host = None;
