@@ -401,3 +401,20 @@ fn tracked_directory_replaced_by_a_link_is_not_followed() {
     assert!(answer.rows.is_empty());
     assert!(answer.coverage.skipped.examples.iter().any(|issue| issue.file == "nested/service.py"));
 }
+
+/// The same swap above an already resolved root, for a nested repository.
+#[test]
+#[cfg(target_os = "linux")]
+fn link_above_a_resolved_root_is_not_followed() {
+    let base = tempfile::tempdir().unwrap();
+    let base = base.path().canonicalize().unwrap();
+    fs::create_dir_all(base.join("outside/deep")).unwrap();
+    fs::write(base.join("outside/deep/a.rs"), "fn private_name() {}\n").unwrap();
+    symlink(base.join("outside"), base.join("nested")).unwrap();
+    assert!(read_file_bytes(&base.join("outside/deep"), "a.rs", MAX_SOURCE_BYTES).is_ok());
+    assert!(read_file_bytes(&base.join("nested/deep"), "a.rs", MAX_SOURCE_BYTES).is_err());
+    for open in [open_worktree, open_worktree_by_name] {
+        assert!(open(&base.join("outside/deep")).is_ok());
+        assert!(open(&base.join("nested/deep")).is_err());
+    }
+}

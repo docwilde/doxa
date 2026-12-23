@@ -603,22 +603,30 @@ fn open_source_file(directory: File, parts: &[CString]) -> Result<File, String> 
 // the descriptor walk; source deadlines, byte caps and rereads are unchanged.
 #[cfg(target_os = "linux")]
 fn linux_source_open(directory: &File, parts: &[CString]) -> Result<Option<File>, String> {
-    #[repr(C)]
-    struct OpenHow { flags: u64, mode: u64, resolve: u64 }
-    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-    const RESOLVE_BENEATH: u64 = 0x08;
     let mut path = Vec::new();
     for part in parts {
         if !path.is_empty() { path.push(b'/'); }
         path.extend_from_slice(part.as_bytes());
     }
     let path = CString::new(path).map_err(|_| "NUL in Git file path")?;
+    linux_open_without_links(directory.as_raw_fd(), &path, libc::O_NOFOLLOW | libc::O_NONBLOCK, true)
+        .map_err(|error| format!("file open: {error}"))
+}
+
+/// `Ok(None)` means this kernel or its filter lacks the call, not a refusal.
+#[cfg(target_os = "linux")]
+fn linux_open_without_links(directory: i32, path: &std::ffi::CStr, flags: i32,
+    beneath: bool) -> std::io::Result<Option<File>> {
+    #[repr(C)]
+    struct OpenHow { flags: u64, mode: u64, resolve: u64 }
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
     let how = OpenHow {
-        flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK) as u64,
+        flags: (libc::O_RDONLY | libc::O_CLOEXEC | flags) as u64,
         mode: 0,
-        resolve: RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
+        resolve: RESOLVE_NO_SYMLINKS | if beneath { RESOLVE_BENEATH } else { 0 },
     };
-    let fd = unsafe { libc::syscall(libc::SYS_openat2, directory.as_raw_fd(), path.as_ptr(),
+    let fd = unsafe { libc::syscall(libc::SYS_openat2, directory, path.as_ptr(),
         &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
     if fd >= 0 { return Ok(Some(unsafe { File::from_raw_fd(fd as i32) })); }
     let error = std::io::Error::last_os_error();
@@ -627,7 +635,32 @@ fn linux_source_open(directory: &File, parts: &[CString]) -> Result<Option<File>
     if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EPERM | libc::ENAMETOOLONG)) {
         return Ok(None);
     }
-    Err(format!("file open: {error}"))
+    Err(error)
+}
+
+/// Open a worktree root that was resolved before. A link found in it now was
+/// put there since, by whoever can write a directory above a nested worktree.
+fn open_worktree(root: &Path) -> std::io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = CString::new(root.as_os_str().as_bytes())?;
+        if let Some(file) = linux_open_without_links(libc::AT_FDCWD, &path, libc::O_DIRECTORY, false)? {
+            return Ok(file);
+        }
+    }
+    open_worktree_by_name(root)
+}
+
+/// For systems without `openat2`. On Linux, where sessions can own a checkout,
+/// this still refuses a link that is in place; it cannot rule out one that
+/// comes and goes during the open.
+fn open_worktree_by_name(root: &Path) -> std::io::Result<File> {
+    let directory = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(root)?;
+    if cfg!(target_os = "linux") && fs::canonicalize(root)? != root {
+        return Err(std::io::Error::other("a link replaced a directory above the worktree"));
+    }
+    Ok(directory)
 }
 
 fn walk_source_file(mut directory: File, parts: &[CString]) -> Result<File, String> {
@@ -650,9 +683,7 @@ fn read_file_bytes(root: &Path, relative: &str, max_bytes: u64) -> Result<RawByt
     // canonicalize + symlink_metadata followed by a pathname open leaks the
     // target's bytes in that race.
     let expected_root = fs::metadata(root).map_err(|e| format!("worktree metadata: {e}"))?;
-    let directory = fs::OpenOptions::new().read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(root).map_err(|e| format!("worktree open: {e}"))?;
+    let directory = open_worktree(root).map_err(|e| format!("worktree open: {e}"))?;
     let opened_root = directory.metadata().map_err(|e| format!("worktree descriptor: {e}"))?;
     if (expected_root.dev(), expected_root.ino()) != (opened_root.dev(), opened_root.ino()) {
         return Err("worktree changed during open".into());
@@ -682,6 +713,7 @@ fn read_file_bytes(root: &Path, relative: &str, max_bytes: u64) -> Result<RawByt
 
 /// Recheck one recorded Rust or Python source without following symlinks in any path
 /// component. This uses the same 1 MiB, descriptor-anchored read as queries.
+/// `root` must be the resolved path that `worktree_root` returns.
 pub fn source_sha256(root: &Path, relative: &str) -> Result<String, String> {
     file_bytes(root, relative).map(|(_, sha, _)| sha)
 }
@@ -1229,9 +1261,7 @@ fn module_base(source: &str) -> PathBuf {
 fn possible_unlisted_candidate(root: &Path, relative: &str) -> bool {
     // Only test for presence. Never read ignored files or follow a candidate's
     // symlinked parent: an unsafe/indeterminate path blocks a positive edge.
-    let Ok(mut directory) = fs::OpenOptions::new().read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(root) else { return true; };
+    let Ok(mut directory) = open_worktree(root) else { return true; };
     let parts = Path::new(relative).components().map(|part| match part {
         std::path::Component::Normal(name) => CString::new(name.as_bytes()).ok(),
         _ => None,
