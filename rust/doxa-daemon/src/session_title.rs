@@ -31,12 +31,18 @@ impl Drop for TitleLock {
     fn drop(&mut self) { unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN); } }
 }
 
-pub(super) fn repo_root(cwd: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+/// A Docker checkout belongs to its worker, so its Git runs in the container.
+fn git(cwd: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut command = Command::new("git");
+    command.args(args)
         .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR").env_remove("GIT_INDEX_FILE")
-        .current_dir(cwd).output().ok()?;
+        .current_dir(cwd);
+    doxa_isolation::workspace::command(command).ok()?.output().ok()
+}
+
+pub(super) fn repo_root(cwd: &Path) -> Option<String> {
+    let output = git(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
     if !output.status.success() { return None; }
     let common = std::path::PathBuf::from(std::str::from_utf8(&output.stdout).ok()?.trim());
     if !common.is_absolute() { return None; }
@@ -70,12 +76,8 @@ fn short_path(cwd: &Path) -> String {
 }
 
 fn branch(cwd: &Path) -> String {
-    let output = Command::new("git")
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR").env_remove("GIT_INDEX_FILE")
-        .current_dir(cwd).output();
-    output.ok().filter(|result| result.status.success())
+    git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .filter(|result| result.status.success())
         .and_then(|result| String::from_utf8(result.stdout).ok())
         .map(|name| safe_part(name.trim(), 80))
         .filter(|name| !name.is_empty())
@@ -120,6 +122,17 @@ pub(super) fn from_registry(runtime: &Path, session_id: &str, base: &str) -> std
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_checkout_without_its_manifest_is_never_read_by_host_git() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("isolation/session/checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        assert!(Command::new("git").args(["init", "-q", "-b", "worker-choice"]).current_dir(&checkout)
+            .status().unwrap().success());
+        assert_eq!(branch(&checkout), "detached");
+        assert_eq!(repo_root(&checkout), None);
+    }
 
     #[test]
     fn repo_title_uses_model_branch_and_main_repo() {
