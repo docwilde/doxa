@@ -430,6 +430,36 @@ mod tests {
     }
 
     #[test]
+    fn automatic_and_explicit_scans_never_run_worktree_configured_programs() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, marker) = (base.path().join("worktree"), base.path().join("ran-on-host"));
+        assert!(Command::new("git").args(["init", "-q"]).arg(&root).status().unwrap().success());
+        fs::write(root.join("lib.rs"), "fn original() {}\n").unwrap();
+        assert!(Command::new("git").args(["config", "core.fsmonitor",
+            &format!("touch '{}'; false", marker.display())]).current_dir(&root).status().unwrap().success());
+        let mut app = App::default();
+        app.size = Rect::new(0, 0, 96, 32); app.rail_visible = false;
+        app.groups[0].tabs.push("session".into());
+        app.session_cwds.insert("session".into(), root.clone());
+        app.poll_codegraph_index();
+        assert!(app.codegraph_index_pending.is_some());
+        for _ in 0..500 {
+            app.poll_codegraph_index();
+            if app.codegraph_index_pending.is_none() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.codegraph_index_pending.is_none());
+        assert!(!marker.exists(), "automatic index preparation ran a worktree program");
+        app.open_codegraph("file lib.rs");
+        for _ in 0..500 {
+            if app.poll_codegraph() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.chip_info.as_ref().unwrap().lines.join("\n").contains("original"));
+        assert!(!marker.exists(), "explicit query ran a worktree program");
+    }
+
+    #[test]
     fn automatic_preparation_is_off_input_path_and_preserves_incomplete_coverage() {
         let root = tempfile::tempdir().unwrap();
         assert!(Command::new("git").args(["init", "-q"]).arg(root.path()).status().unwrap().success());

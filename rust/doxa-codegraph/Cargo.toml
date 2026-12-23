@@ -10,6 +10,7 @@ name = "doxa-codegraph"
 path = "src/main.rs"
 
 [dependencies]
+doxa-isolation = { path = "../doxa-isolation" }
 libc = "0.2"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 ring = "0.17"
