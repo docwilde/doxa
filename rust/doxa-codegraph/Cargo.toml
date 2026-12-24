@@ -1,6 +1,6 @@
 [package]
 name = "doxa-codegraph"
-version = "2.0.0-beta.103"
+version = "2.0.0-beta.104"
 edition = "2021"
 publish = false
 license = "AGPL-3.0-only"
@@ -10,6 +10,7 @@ name = "doxa-codegraph"
 path = "src/main.rs"
 
 [dependencies]
+doxa-isolation = { path = "../doxa-isolation" }
 libc = "0.2"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 ring = "0.17"

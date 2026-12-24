@@ -5,6 +5,23 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.104 — 2026-12-24
+
+**Code graph in Docker sessions**
+
+- Run the code graph's Git inside the session container for `docker-open` and `docker-offline`. It ran on the host in the session's checkout, where settings written from inside the container could start programs.
+- Run it elsewhere without the repository's file monitor, hooks or fetches of missing objects, and refuse a `core.worktree` that points to another directory.
+- A stopped Docker session shows no code graph until it is resumed. The session title also reads its branch through the container.
+
+**History picker**
+
+- One Codex hit no longer empties the LORE search of the history picker. Codex hits are skipped one by one and the others are listed (#332).
+
+**Not covered**
+
+- `!` commands typed in a Docker session and MCP servers still run on the host, in the session's checkout.
+- `lore-rs codegraph` keeps LORE's own older copy of this code until LORE takes this release.
+
 ## 2.0.0-beta.103 — 2026-12-13
 
 **LORE 0.62.44**

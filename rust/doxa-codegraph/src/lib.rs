@@ -29,6 +29,8 @@ mod rust_bounds;
 mod whole_scan;
 #[cfg(target_os = "linux")]
 mod semantic_broker;
+#[cfg(test)]
+mod worktree_git_tests;
 
 const MAX_FILES: usize = 20_000;
 const MAX_PATH_BYTES: usize = 4_096;
@@ -233,20 +235,76 @@ fn source_language(path: &str) -> Option<&'static str> {
     }
 }
 
+/// The checkout of a Docker session that contains `path`, if there is one.
+/// A ROOT-hardened session is not listed: its worker never sees the host
+/// checkout, which is a private mirror that only the owner writes.
+fn container_checkout(path: &Path) -> Result<Option<PathBuf>, String> {
+    let manifest = doxa_isolation::workspace::manifest_for(path)
+        .map_err(|e| format!("session isolation: {e}"))?;
+    Ok(manifest.filter(|manifest| manifest.profile.docker()
+        && manifest.profile != doxa_isolation::Profile::DockerHardened)
+        .map(|manifest| manifest.checkout))
+}
+
+/// The only place this crate starts Git. Git reads settings from the worktree
+/// it inspects, and some of them name programs to run. A Docker session can
+/// write its checkout, so that Git runs in the session's container or not at
+/// all. For every other worktree the settings below outrank the repository:
+/// no fsmonitor, no hooks and no fetch of missing objects. The owner's global
+/// configuration stays in effect because excludes and safe.directory live there.
+fn worktree_git(root: &Path, args: &[&str], max_stdout: usize) -> Result<Vec<u8>, String> {
+    let mut command = Command::new("git");
+    command.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+        .args(args).current_dir(root)
+        // Older Git ignores the first variable; the second refuses every transport.
+        .env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "")
+        // Untranslated messages, so that an error report is recognized.
+        .env("LC_ALL", "C");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"] {
+        command.env_remove(name);
+    }
+    if container_checkout(root)?.is_some() {
+        command = doxa_isolation::workspace::command(command).map_err(|e| e.to_string())?;
+    }
+    bounded_git_output(command, max_stdout, MAX_GIT_TIME)
+}
+
 pub fn worktree_root(path: &Path) -> Result<PathBuf, String> {
     let requested = fs::canonicalize(path).map_err(|e| format!("worktree path: {e}"))?;
-    let output = bounded_git_output(Path::new("git"), &requested,
-        &["rev-parse", "--show-toplevel"], MAX_PATH_BYTES, MAX_GIT_TIME)
+    let named = std::path::absolute(path).map_err(|e| format!("worktree path: {e}"))?;
+    if container_checkout(&named)?.is_some_and(|checkout| !requested.starts_with(checkout)) {
+        return Err("worktree path leaves its session checkout".into());
+    }
+    let checkout = container_checkout(&requested)?;
+    let output = worktree_git(&requested, &["rev-parse", "--show-toplevel"], MAX_PATH_BYTES)
         .map_err(|e| format!("Git root lookup: {e}"))?;
-    let root = String::from_utf8(output).map_err(|_| "non-UTF-8 Git root")?;
-    let root = root.strip_suffix('\n').ok_or("invalid Git root reply")?;
-    fs::canonicalize(root).map_err(|e| format!("Git root: {e}"))
+    let reported = String::from_utf8(output).map_err(|_| "non-UTF-8 Git root")?;
+    let reported = reported.strip_suffix('\n').ok_or("invalid Git root reply")?;
+    let reported = match &checkout {
+        // Container Git names its own mount point, never a host directory.
+        Some(checkout) => Path::new(reported).strip_prefix("/workspace").ok()
+            .map(|relative| checkout.join(relative)),
+        None => Some(fs::canonicalize(reported).map_err(|e| format!("Git root: {e}"))?),
+    };
+    // `core.worktree` can name any directory. Accept only the one that holds
+    // the repository Git found above the requested path.
+    let root = requested.ancestors()
+        .take_while(|directory| checkout.as_ref().is_none_or(|checkout| directory.starts_with(checkout)))
+        .find(|directory| {
+            let entry = directory.join(".git");
+            entry.is_file() || entry.join("HEAD").symlink_metadata().is_ok()
+        });
+    match root {
+        Some(root) if reported.as_deref() == Some(root) => Ok(root.to_path_buf()),
+        _ => Err("Git reports a worktree root other than the requested checkout; \
+            a core.worktree setting that points elsewhere is refused".into()),
+    }
 }
 
 fn listed_files(root: &Path) -> Result<BTreeSet<String>, String> {
-    let output = bounded_git_output(Path::new("git"), root,
-        &["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-        MAX_LIST_BYTES, MAX_GIT_TIME)
+    let output = worktree_git(root,
+        &["ls-files", "--cached", "--others", "--exclude-standard", "-z"], MAX_LIST_BYTES)
         .map_err(|e| format!("Git worktree enumeration {e}; no partial answer"))?;
     let mut paths = BTreeSet::new();
     if output.last().is_some_and(|byte| *byte != 0) {
@@ -267,11 +325,9 @@ fn listed_files(root: &Path) -> Result<BTreeSet<String>, String> {
 // `Command::output` buffers arbitrarily much data and waits without a deadline.
 // Git enumeration is part of every complete-inventory claim, including stored
 // snapshot readback, so failure here must end without returning a partial set.
-fn bounded_git_output(program: &Path, root: &Path, args: &[&str], max_stdout: usize,
+fn bounded_git_output(mut command: Command, max_stdout: usize,
     timeout: Duration) -> Result<Vec<u8>, String> {
-    let mut command = Command::new(program);
-    command.arg("-C").arg(root).args(args)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
@@ -290,7 +346,7 @@ fn bounded_git_output(program: &Path, root: &Path, args: &[&str], max_stdout: us
         }
         let deadline = Instant::now() + timeout;
         let mut output = Vec::new();
-        let mut error_bytes = 0usize;
+        let mut diagnostics = Vec::new();
         let mut stdout_open = true;
         let mut stderr_open = true;
         while stdout_open || stderr_open {
@@ -321,8 +377,8 @@ fn bounded_git_output(program: &Path, root: &Path, args: &[&str], max_stdout: us
                         output.extend_from_slice(&buf[..n]);
                     }
                     Ok(n) => {
-                        error_bytes = error_bytes.saturating_add(n);
-                        if error_bytes > MAX_GIT_STDERR_BYTES {
+                        diagnostics.extend_from_slice(&buf[..n]);
+                        if diagnostics.len() > MAX_GIT_STDERR_BYTES {
                             return Err("exceeded stderr byte limit".into());
                         }
                     }
@@ -347,6 +403,11 @@ fn bounded_git_output(program: &Path, root: &Path, args: &[&str], max_stdout: us
             };
             if let Some(success) = exited {
                 if !success { return Err("failed".into()); }
+                // Git can report an unreadable object, leave its paths out of
+                // the listing and still exit with success.
+                if diagnostics.split(|byte| *byte == b'\n').any(|line| line.starts_with(b"error:")) {
+                    return Err("reported an error".into());
+                }
                 return Ok(output);
             }
             if Instant::now() >= deadline { return Err("exceeded deadline".into()); }
@@ -542,22 +603,30 @@ fn open_source_file(directory: File, parts: &[CString]) -> Result<File, String> 
 // the descriptor walk; source deadlines, byte caps and rereads are unchanged.
 #[cfg(target_os = "linux")]
 fn linux_source_open(directory: &File, parts: &[CString]) -> Result<Option<File>, String> {
-    #[repr(C)]
-    struct OpenHow { flags: u64, mode: u64, resolve: u64 }
-    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-    const RESOLVE_BENEATH: u64 = 0x08;
     let mut path = Vec::new();
     for part in parts {
         if !path.is_empty() { path.push(b'/'); }
         path.extend_from_slice(part.as_bytes());
     }
     let path = CString::new(path).map_err(|_| "NUL in Git file path")?;
+    linux_open_without_links(directory.as_raw_fd(), &path, libc::O_NOFOLLOW | libc::O_NONBLOCK, true)
+        .map_err(|error| format!("file open: {error}"))
+}
+
+/// `Ok(None)` means this kernel or its filter lacks the call, not a refusal.
+#[cfg(target_os = "linux")]
+fn linux_open_without_links(directory: i32, path: &std::ffi::CStr, flags: i32,
+    beneath: bool) -> std::io::Result<Option<File>> {
+    #[repr(C)]
+    struct OpenHow { flags: u64, mode: u64, resolve: u64 }
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
     let how = OpenHow {
-        flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK) as u64,
+        flags: (libc::O_RDONLY | libc::O_CLOEXEC | flags) as u64,
         mode: 0,
-        resolve: RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
+        resolve: RESOLVE_NO_SYMLINKS | if beneath { RESOLVE_BENEATH } else { 0 },
     };
-    let fd = unsafe { libc::syscall(libc::SYS_openat2, directory.as_raw_fd(), path.as_ptr(),
+    let fd = unsafe { libc::syscall(libc::SYS_openat2, directory, path.as_ptr(),
         &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
     if fd >= 0 { return Ok(Some(unsafe { File::from_raw_fd(fd as i32) })); }
     let error = std::io::Error::last_os_error();
@@ -566,7 +635,32 @@ fn linux_source_open(directory: &File, parts: &[CString]) -> Result<Option<File>
     if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EPERM | libc::ENAMETOOLONG)) {
         return Ok(None);
     }
-    Err(format!("file open: {error}"))
+    Err(error)
+}
+
+/// Open a worktree root that was resolved before. A link found in it now was
+/// put there since, by whoever can write a directory above a nested worktree.
+fn open_worktree(root: &Path) -> std::io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = CString::new(root.as_os_str().as_bytes())?;
+        if let Some(file) = linux_open_without_links(libc::AT_FDCWD, &path, libc::O_DIRECTORY, false)? {
+            return Ok(file);
+        }
+    }
+    open_worktree_by_name(root)
+}
+
+/// For systems without `openat2`. On Linux, where sessions can own a checkout,
+/// this still refuses a link that is in place; it cannot rule out one that
+/// comes and goes during the open.
+fn open_worktree_by_name(root: &Path) -> std::io::Result<File> {
+    let directory = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(root)?;
+    if cfg!(target_os = "linux") && fs::canonicalize(root)? != root {
+        return Err(std::io::Error::other("a link replaced a directory above the worktree"));
+    }
+    Ok(directory)
 }
 
 fn walk_source_file(mut directory: File, parts: &[CString]) -> Result<File, String> {
@@ -589,9 +683,7 @@ fn read_file_bytes(root: &Path, relative: &str, max_bytes: u64) -> Result<RawByt
     // canonicalize + symlink_metadata followed by a pathname open leaks the
     // target's bytes in that race.
     let expected_root = fs::metadata(root).map_err(|e| format!("worktree metadata: {e}"))?;
-    let directory = fs::OpenOptions::new().read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(root).map_err(|e| format!("worktree open: {e}"))?;
+    let directory = open_worktree(root).map_err(|e| format!("worktree open: {e}"))?;
     let opened_root = directory.metadata().map_err(|e| format!("worktree descriptor: {e}"))?;
     if (expected_root.dev(), expected_root.ino()) != (opened_root.dev(), opened_root.ino()) {
         return Err("worktree changed during open".into());
@@ -621,6 +713,7 @@ fn read_file_bytes(root: &Path, relative: &str, max_bytes: u64) -> Result<RawByt
 
 /// Recheck one recorded Rust or Python source without following symlinks in any path
 /// component. This uses the same 1 MiB, descriptor-anchored read as queries.
+/// `root` must be the resolved path that `worktree_root` returns.
 pub fn source_sha256(root: &Path, relative: &str) -> Result<String, String> {
     file_bytes(root, relative).map(|(_, sha, _)| sha)
 }
@@ -1168,9 +1261,7 @@ fn module_base(source: &str) -> PathBuf {
 fn possible_unlisted_candidate(root: &Path, relative: &str) -> bool {
     // Only test for presence. Never read ignored files or follow a candidate's
     // symlinked parent: an unsafe/indeterminate path blocks a positive edge.
-    let Ok(mut directory) = fs::OpenOptions::new().read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(root) else { return true; };
+    let Ok(mut directory) = open_worktree(root) else { return true; };
     let parts = Path::new(relative).components().map(|part| match part {
         std::path::Component::Normal(name) => CString::new(name.as_bytes()).ok(),
         _ => None,
@@ -1627,23 +1718,30 @@ mod tests {
         script
     }
 
+    fn bounded_output(program: &Path, root: &Path, args: &[&str], max_stdout: usize,
+        timeout: Duration) -> Result<Vec<u8>, String> {
+        let mut command = Command::new(program);
+        command.arg("-C").arg(root).args(args);
+        bounded_git_output(command, max_stdout, timeout)
+    }
+
     #[test]
     fn git_inventory_command_bounds_output_and_time_before_accepting_it() {
         let root = tempfile::tempdir().unwrap();
         let good = fake_git(root.path(), "printf 'a.rs\\000b.py\\000'");
-        let output = bounded_git_output(&good, root.path(), &["ls-files"], 10,
+        let output = bounded_output(&good, root.path(), &["ls-files"], 10,
             Duration::from_secs(1)).unwrap();
         assert_eq!(output, b"a.rs\0b.py\0");
 
         let flood = fake_git(root.path(), "exec yes excess");
         let started = Instant::now();
-        let error = bounded_git_output(&flood, root.path(), &["ls-files"], 1024,
+        let error = bounded_output(&flood, root.path(), &["ls-files"], 1024,
             Duration::from_secs(1)).unwrap_err();
         assert!(error.contains("output byte limit"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(2));
 
         let stderr_flood = fake_git(root.path(), "exec yes excess >&2");
-        let error = bounded_git_output(&stderr_flood, root.path(), &["ls-files"], 1024,
+        let error = bounded_output(&stderr_flood, root.path(), &["ls-files"], 1024,
             Duration::from_secs(1)).unwrap_err();
         assert!(error.contains("stderr byte limit"), "{error}");
 
@@ -1651,7 +1749,7 @@ mod tests {
         // process keeps running without ever completing the enumeration.
         let closed_pipes = fake_git(root.path(), "exec 1>&- 2>&-; exec sleep 30");
         let started = Instant::now();
-        let error = bounded_git_output(&closed_pipes, root.path(), &["ls-files"], 1024,
+        let error = bounded_output(&closed_pipes, root.path(), &["ls-files"], 1024,
             Duration::from_millis(150)).unwrap_err();
         assert!(error.contains("deadline"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -1659,12 +1757,12 @@ mod tests {
         // A child can exit while its descendant keeps the output pipe open.
         // A completed inventory still needs EOF before it can be accepted.
         let inherited_pipe = fake_git(root.path(), "sleep 30 & exit 0");
-        let error = bounded_git_output(&inherited_pipe, root.path(), &["ls-files"], 1024,
+        let error = bounded_output(&inherited_pipe, root.path(), &["ls-files"], 1024,
             Duration::from_millis(150)).unwrap_err();
         assert!(error.contains("deadline"), "{error}");
 
         let failed = fake_git(root.path(), "printf 'a.rs\\000'; exit 7");
-        let error = bounded_git_output(&failed, root.path(), &["ls-files"], 1024,
+        let error = bounded_output(&failed, root.path(), &["ls-files"], 1024,
             Duration::from_secs(1)).unwrap_err();
         assert!(error.contains("failed"), "{error}");
     }
@@ -1677,7 +1775,7 @@ mod tests {
             "sh \"$2/started\" \"$2/leaked\" >/dev/null 2>&1 &\n",
             "while [ ! -f \"$2/started\" ]; do sleep 0.01; done\n",
             "exit 7"));
-        let error = bounded_git_output(&program, root.path(), &["ls-files"], 1024,
+        let error = bounded_output(&program, root.path(), &["ls-files"], 1024,
             Duration::from_secs(2)).unwrap_err();
         assert!(error.contains("failed"), "{error}");
         assert!(root.path().join("started").exists());
