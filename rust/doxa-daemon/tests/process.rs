@@ -1698,11 +1698,14 @@ fn codex_prompt_append_failure_withholds_provider_execution() {
     loop {
         let frame = receive(&mut reader);
         if frame["event"]["type"] == "turn_done" {
-            assert_eq!(frame["event"]["data"]["is_error"], true);
-            assert!(frame["event"]["data"]["error"]
-                .as_str()
-                .unwrap()
-                .contains("prompt could not be persisted"));
+            let done = &frame["event"]["data"];
+            assert_eq!(done["is_error"], true);
+            if cfg!(target_os = "linux") {
+                assert!(done["error"].as_str().unwrap().contains("prompt could not be persisted"), "{done}");
+            } else {
+                // Protected Codex is Linux only, so its start is refused before anything is saved.
+                assert_eq!(done["usage_source"], "codex_not_sent", "{done}");
+            }
             break;
         }
     }
