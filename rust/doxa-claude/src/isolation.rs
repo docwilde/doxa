@@ -65,6 +65,10 @@ fn bytes_with_mode(path: &Path, limit: u64, forbidden_mode: u32) -> io::Result<V
     }
     Ok(bytes)
 }
+/// A file that only its owner can read.
+pub(crate) fn private_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    bytes_with_mode(path, limit, 0o077)
+}
 fn write(path: &Path, data: &[u8]) -> io::Result<()> {
     directory(path.parent().ok_or_else(unsafe_path)?)?;
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
@@ -210,7 +214,12 @@ fn copy_tree(
         }
         let src = entry.path();
         let dst = dest.join(name);
-        let real = policy.resolve(&src)?;
+        let real = match policy.resolve(&src) {
+            Ok(real) => real,
+            // A link to something that is gone. The rest is still usable.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         if real.file_name().is_some_and(|name| name == ".credentials.json") {
             continue;
         }
@@ -598,6 +607,17 @@ mod tests {
         assert!(plugin_external_roots(&config, "safe@market").is_err());
     }
 
+    #[test]
+    fn a_link_to_a_removed_skill_does_not_end_the_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, dest) = (root.path().join("skills"), root.path().join("private/skills"));
+        fs::create_dir_all(source.join("kept")).unwrap();
+        fs::write(source.join("kept/SKILL.md"), "kept").unwrap();
+        std::os::unix::fs::symlink(root.path().join("removed"), source.join("gone")).unwrap();
+        snapshot(&source, &dest, false).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("kept/SKILL.md")).unwrap(), "kept");
+        assert!(fs::symlink_metadata(dest.join("gone")).is_err());
+    }
     #[test]
     fn snapshot_never_deletes_unowned_directory_or_reads_special_file() {
         let dir = tempfile::tempdir().unwrap();

@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-claude"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "doxa-input",
  "doxa-isolation",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-codegraph"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "doxa-isolation",
  "libc",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-daemon"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "doxa-claude",
  "doxa-engines",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-engines"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "doxa-input",
  "doxa-isolation",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-fleet"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "doxa-isolation",
  "doxa-protocol",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-hub"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-input"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-isolation"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "doxa-router",
  "errno",
@@ -614,9 +614,9 @@ dependencies = [
 
 [[package]]
 name = "doxa-lore"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
- "doxa-codegraph 2.0.0-beta.104",
+ "doxa-codegraph 2.0.0-beta.105",
  "doxa-state",
  "doxa-vendors",
  "libc",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-mcp"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "doxa-vendors",
  "libc",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-peers"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "bytes",
  "doxa-isolation",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-protocol"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "serde",
  "serde_json",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-remote"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "bytes",
  "doxa-lore",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-remote-wire"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-router"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "doxa-vendors",
  "libc",
@@ -719,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-runtime"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "doxa-input",
  "doxa-protocol",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-state"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "libc",
  "serde",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-transcript"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "doxa-vendors",
  "libc",
@@ -754,11 +754,11 @@ dependencies = [
 
 [[package]]
 name = "doxa-tui"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "crossterm",
  "doxa-claude",
- "doxa-codegraph 2.0.0-beta.104",
+ "doxa-codegraph 2.0.0-beta.105",
  "doxa-engines",
  "doxa-fleet",
  "doxa-input",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-vendors"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "futures-util",
  "libc",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "doxa-worktrees"
-version = "2.0.0-beta.104"
+version = "2.0.0-beta.105"
 dependencies = [
  "doxa-isolation",
  "doxa-state",
@@ -1594,8 +1594,8 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "lore-core"
-version = "0.62.44"
-source = "git+https://github.com/docwilde/LORE?rev=6eb03a4ce243c3d938d441e2bf0c7cb74bd28891#6eb03a4ce243c3d938d441e2bf0c7cb74bd28891"
+version = "0.63.3"
+source = "git+https://github.com/docwilde/LORE?rev=bea2fee178643ddb41405e7e3cc5ee3400bbb3f7#bea2fee178643ddb41405e7e3cc5ee3400bbb3f7"
 dependencies = [
  "doxa-codegraph 2.0.0-beta.90",
  "fancy-regex",

@@ -970,6 +970,10 @@ pub struct InputQuestion {
     pub options: Vec<QuestionOption>,
 }
 
+/// A request takes no answer from the keyboard before it has been in sight and
+/// the keyboard quiet for this long. Otherwise typing a prompt could approve it.
+const REQUEST_PAUSE: Duration = Duration::from_millis(700);
+
 #[derive(Clone, Debug)]
 pub struct InputRequest {
     pub session_id: String,
@@ -991,6 +995,10 @@ pub struct InputRequest {
     review_rows: Cell<(usize, usize)>,
     /// When a press last moved on through the request instead of approving it.
     read_on: Option<Instant>,
+    /// Since when it has been in sight without a break. Painting sets it.
+    shown: Cell<Option<Instant>>,
+    /// The user went from an unfinished draft into this request.
+    entered: Cell<bool>,
     pub free_text: String,
     pub free_cursor: usize,
     pub scroll: u16,
@@ -1101,10 +1109,17 @@ impl InputRequest {
             review_complete: Cell::new(false),
             review_rows: Cell::new((0, 0)),
             read_on: None,
+            shown: Cell::new(None),
+            entered: Cell::new(false),
             free_text: String::new(),
             free_cursor: 0,
             scroll: 0,
         })
+    }
+
+    /// Nobody has read a request that has only just come into sight.
+    fn in_sight(&self, now: Instant) -> bool {
+        self.shown.get().is_some_and(|since| now.saturating_duration_since(since) >= REQUEST_PAUSE)
     }
 
     /// What the first choice does right now. A request that must be read in
@@ -1787,6 +1802,8 @@ pub struct App {
     permission_confirm_dont_ask: bool,
     pending_permission_changes: Vec<(String, String)>,
     stop_confirmation: Option<String>,
+    /// The stop key opened the question. Its stop also forgets the saved tab.
+    stop_from_key: bool,
     pending_stops: Vec<String>,
     delete_confirmation: Option<(String, PathBuf, usize)>,
     delete_after_stop: Option<(String, PathBuf)>,
@@ -1843,6 +1860,10 @@ pub struct App {
     pub pending_prompts: Vec<(String, String)>,
     pending_peer_messages: Vec<(String, String, String)>,
     pub input_requests: Vec<InputRequest>,
+    /// The last paint showed the active request.
+    request_painted: Cell<bool>,
+    /// The last key that did not go to a request.
+    last_key: Option<Instant>,
     pub pending_answers: Vec<(String, String, serde_json::Value)>,
     permission_grants: HashSet<(String, String)>,
     pub rejected_drafts: HashMap<String, Vec<String>>,
@@ -2111,6 +2132,7 @@ impl Default for App {
             permission_confirm_dont_ask: false,
             pending_permission_changes: Vec::new(),
             stop_confirmation: None,
+            stop_from_key: false,
             pending_stops: Vec::new(),
             delete_confirmation: None,
             delete_after_stop: None,
@@ -2164,6 +2186,8 @@ impl Default for App {
             pending_prompts: Vec::new(),
             pending_peer_messages: Vec::new(),
             input_requests: Vec::new(),
+            request_painted: Cell::new(false),
+            last_key: None,
             pending_answers: Vec::new(),
             permission_grants: HashSet::new(),
             rejected_drafts: HashMap::new(),

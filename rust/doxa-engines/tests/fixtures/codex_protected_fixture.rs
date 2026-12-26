@@ -129,6 +129,13 @@ else:
     assert operation['method']=='thread/compact/start' and operation['params']=={'threadId':'thread-actual'}
     send({'id':operation['id'],'result':{}})
     notice('turn/started',turn={'id':'turn-compact','status':'inProgress'})
+    if mode=='interrupted':
+        assert read()['method']=='turn/interrupt'
+        notice('turn/completed',turn={'id':'turn-compact','status':'interrupted','error':None})
+        followup=read(); assert followup['method']=='turn/start'
+        send({'id':followup['id'],'result':{'turn':{'id':'turn-followup'}}})
+        notice('turn/completed',turn={'id':'turn-followup','status':'completed','error':None})
+        sys.exit(0)
     run={'eventName':'preCompact','source':'sessionFlags','sourcePath':'/<session-flags>/config.toml','handlerType':'command','executionMode':'sync','status':'failed' if mode=='failed' else 'stopped' if mode.startswith('blocked') else 'completed'}
     if mode=='order': notice('item/completed',turnId='turn-compact',item={'id':'compact','type':'contextCompaction'})
     if mode=='foreign': send({'method':'hook/completed','params':{'threadId':'thread-other','turnId':'turn-compact','run':run}})

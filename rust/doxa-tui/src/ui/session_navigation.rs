@@ -176,7 +176,19 @@ impl App {
         if self.offline_ids.contains(&id) {
             self.notice = "This session is already stopped".into(); return;
         }
+        if self.stop_loses_work(&id) {
+            self.open_stop_confirmation();
+            self.stop_from_key = true;
+            return;
+        }
         self.local_sessions_stop(crate::sessions::Action::Kill(id));
+    }
+
+    /// A turn is running or prompts wait. An unknown state counts as busy.
+    pub(super) fn stop_loses_work(&self, id: &str) -> bool {
+        self.session_activity.get(id).is_none_or(|(running, queued)| *running || *queued > 0)
+            || self.input_requests.iter().any(|request| request.session_id == id)
+            || self.pending_prompts.iter().any(|(session, _)| session == id)
     }
 
     pub(super) fn start_session_delete(&mut self, id: String, cwd: std::path::PathBuf) {

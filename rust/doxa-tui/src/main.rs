@@ -105,9 +105,10 @@ Commands:
 
 Run doxa without a command to restore this project's saved tabs or start
 a session with the configured engine (Claude by default). Pass --engine or --model to start a new session.
-Ctrl+T opens a new tab; Alt+T opens tool calls. Ctrl+X closes the active tab
-and hides it from the rail without stopping its daemon; /resume reopens it. Ctrl+Q exits DOXA
-and leaves running sessions detached. Ctrl+Left/Right switches tabs in the
+Ctrl+T opens a new tab; Alt+T opens tool calls. Ctrl+W closes the active tab
+and hides it from the rail without stopping its daemon; /resume reopens it. Ctrl+X stops
+the active daemon and asks first while a turn is running or prompts are queued. Ctrl+Q
+exits DOXA and leaves running sessions detached. Ctrl+Left/Right switches tabs in the
 current pane; Shift+Left/Right switches between pane prompts. Change window
 shortcuts in /settings → Keys or with `doxa settings set key_new_tab Alt+N`.
 Inside the TUI, /remote-connect URL HOST_ID shares local sessions while this
@@ -554,8 +555,9 @@ fn run(args: &[String]) -> io::Result<()> {
         Some("doctor") => {
             let daemon = launch::daemon_binary();
             let runtime = discovery::runtime_dir();
+            let config = launch::config().and_then(|_| settings::config_path());
             let mut missing = false;
-            let mut checks = vec![("daemon", daemon), ("runtime", runtime)];
+            let mut checks = vec![("daemon", daemon), ("runtime", runtime), ("config", config)];
             match options.engine {
                 launch::Engine::Codex => {
                     checks.push(("codex", launch::codex_executable(&options)));
@@ -692,6 +694,8 @@ fn run(args: &[String]) -> io::Result<()> {
             bridge::run_socket(&session.socket)
         }
         None => {
+            // Saved tabs start on their own here. Refuse before any of them does.
+            launch::config()?;
             startup_message("Restoring sessions");
             let scope = discovery::current_scope()?;
             let sessions: Vec<_> = discovery::sessions()?
@@ -753,6 +757,7 @@ fn worktrees(args: &[String]) -> io::Result<()> {
 
 fn fleet(args: &[String]) -> io::Result<()> {
     if args.iter().any(|arg|matches!(arg.as_str(),"--help"|"-h")) {print!("{}",fleet_control::HELP);return Ok(());}
+    if args.first().is_some_and(|arg| matches!(arg.as_str(), "start" | "resume" | "preflight")) { launch::config()?; }
     if let [command, path, flag, model, option, value] = args {
         if command == "evaluate-checkpoints-development" && flag == "--alignment-supervisor" && option == "--threshold" {
             let model = doxa_fleet::judge::Model::parse(model)?;

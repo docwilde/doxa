@@ -115,7 +115,7 @@ fn request_with_threshold(model:&Model,instructions:&str,input:&Value,threshold:
 }
 /// Reservation uses one input token per request byte, including instructions,
 /// and the hard output cap. It is intentionally conservative. Failed calls
-/// retain their reservation, so retries cannot evade the shared ceiling.
+/// retain their reservation, so later calls cannot evade the shared ceiling.
 #[cfg(test)]
 fn reserve(context:&Context,model:&Model,request:&Value)->io::Result<Reservation>{
     reserve_for_message(context,model,request,None,None,false)
@@ -127,9 +127,13 @@ fn reserve_for_message(context:&Context,model:&Model,request:&Value,message_sha2
     let (input_rate,output_rate)=if let Some(decision) = DecisionModel::parse(&model.model).filter(|decision| decision.provider() == model.provider) {(decision.input_usd_micros_per_million() as f64 / 1_000_000.0,0.0)}else{(context.review.input_usd_per_million,context.review.output_usd_per_million)};
     let cost=(input_bound*input_rate+OUTPUT_TOKENS as f64*output_rate)/1_000_000.0;
     let request_sha256=hash(request)?;
+    let enforced=(if semantic{context.review.message_mode}else{context.review.supervisor_mode})==crate::Mode::Enforce;
     transaction(context,|state|{
-        if state.accounting_unknown{state.paused=true;return Err(invalid("independent review spend is unknown; reconcile before retry"));}
-        if state.calls>=context.review.max_calls||state.reserved_usd+cost>context.review.budget_usd{state.paused=true;state.reason="independent review budget or call ceiling reached".into();return Err(invalid("independent review budget or call ceiling reached"));}
+        if state.accounting_unknown{state.paused=true;return Err(invalid("a review spent more than its reservation; no further review in this run"));}
+        if state.calls>=context.review.max_calls||state.reserved_usd+cost>context.review.budget_usd{
+            if enforced{state.paused=true;state.reason="independent review budget or call ceiling reached".into();}
+            return Err(invalid("independent review budget or call ceiling reached"));
+        }
         state.calls+=1;state.reserved_usd+=cost;
         let invocation_id=uuid::Uuid::new_v4().to_string();
         state.observations.push(json!({"event":"review_reserved","model":model.display(),"input_sha256":request_sha256,"request_sha256":request_sha256,"message_sha256":message_sha256,"reviewed_message_sha256":reviewed_message_sha256,"invocation_id":invocation_id,"reserved_usd":cost,"call":state.calls,"at":crate::unix_now()}));
@@ -186,8 +190,9 @@ fn evaluate_request_at_reviewed(context:&Context,model:&Model,body:&Value,endpoi
     if let Ok(response)=&mut response {response.review_receipt=receipt;}
     response
 }
-/// Persist verified usage as a subtotal. A reserved failure leaves a sticky
-/// uncertainty marker: neither retries nor human resume can declare it free.
+/// Persist verified usage as a subtotal. A failed call costs at most its
+/// reservation, which stays counted as spent; the caller's mode decides about a
+/// pause. Only usage above a reservation leaves a sticky uncertainty marker.
 fn settle(context:&Context,model:&Model,reservation:&Reservation,response:&io::Result<Response>)->io::Result<Option<ReviewReceipt>> {
     transaction(context,|state| {
         let mut receipt=None;
@@ -205,8 +210,6 @@ fn settle(context:&Context,model:&Model,reservation:&Reservation,response:&io::R
                 receipt=Some(verified);
             },
             Err(error)=>{
-                state.accounting_unknown=true;state.paused=true;
-                state.reason="reserved review failed without verified usage; reconcile spend before resume".into();
                 state.observations.push(json!({"event":"review_failed","invocation_id":reservation.invocation_id,"call":reservation.call,"request_sha256":reservation.request_sha256,"model":model.display(),"failure_category":failure_category(error),"reservation_retained":true,"at":crate::unix_now()}));
             },
         }
@@ -361,7 +364,7 @@ mod tests {
         assert!(reserve_for_message(&context,&model,&request,None,None,false).is_err());let state=transaction(&context,|state|Ok(state.clone())).unwrap();assert_eq!(state.calls,1);assert_eq!(state.reserved_usd,reserved.cost);
     }
     #[test]
-    fn failed_reserved_review_keeps_known_subtotal_reservations_and_sticky_unknown() {
+    fn failed_reserved_review_counts_as_spent_and_only_overspending_is_sticky() {
         use std::os::unix::fs::PermissionsExt;
         let dir=tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -382,15 +385,19 @@ mod tests {
         let failed=crate::read_private::<crate::State>(&context.state_path,crate::MAX_STATE).unwrap();
         assert_eq!(failed.calls,2);assert_eq!(failed.reserved_usd,first.cost+second.cost);
         assert_eq!(failed.actual_estimated_usd,before.actual_estimated_usd);
-        assert!(failed.accounting_unknown && failed.paused);
+        assert!(!failed.accounting_unknown && !failed.paused);
+        assert!(crate::resume_review(&context,&context.charter_sha256).is_ok());
+        // The failed reservation still narrows the budget of later calls.
+        let third=reserve(&context,&model,&body).unwrap();
+        let over=Ok(Response {result:json!({"synthetic":true}),model:model.model.clone(),input_tokens:10_000_000,output_tokens:10,latency_ms:1,review_receipt:None});
+        settle(&context,&model,&third,&over).unwrap();
         // Loss of the bounded event ring must not erase accounting uncertainty.
         transaction(&context,|state|{state.observations.clear();Ok(())}).unwrap();
         assert!(crate::resume_review(&context,&context.charter_sha256).is_err());
         assert!(reserve(&context,&model,&body).is_err());
         let final_state=crate::read_private::<crate::State>(&context.state_path,crate::MAX_STATE).unwrap();
-        assert_eq!(final_state.calls,2);assert_eq!(final_state.reserved_usd,first.cost+second.cost);
-        assert_eq!(final_state.actual_estimated_usd,before.actual_estimated_usd);
-        assert!(final_state.accounting_unknown);
+        assert_eq!(final_state.calls,3);assert_eq!(final_state.reserved_usd,first.cost+second.cost+third.cost);
+        assert!(final_state.accounting_unknown && final_state.paused);
     }
 
     #[test]
@@ -456,7 +463,7 @@ mod tests {
         }
     }
     #[test]
-    fn failed_http_review_retains_unknown_spend_and_only_closed_diagnostics() {
+    fn failed_http_review_retains_its_reservation_and_only_closed_diagnostics() {
         use crate::{Assignment, Charter, ReviewConfig};
         use std::os::unix::fs::PermissionsExt;
         for (status, category) in [(401,"http_auth_refused"),(402,"http_payment_required"),(429,"http_rate_limited"),(503,"http_service_error")] {
@@ -488,14 +495,13 @@ mod tests {
             worker.join().unwrap();
             assert_eq!(error.to_string(),"independent review service refused");
             let state=transaction(&context,|state|Ok(state.clone())).unwrap();
-            assert!(state.accounting_unknown&&state.paused);
+            assert!(!state.accounting_unknown&&!state.paused,"shadow mode never pauses");
             assert_eq!(state.calls,1);assert!(state.reserved_usd>0.0);assert_eq!(state.actual_estimated_usd,0.0);
             assert_eq!(state.observations.last().unwrap()["failure_category"],category);
             assert_eq!(state.observations.last().unwrap()["reservation_retained"],true);
             let journal=std::fs::read_to_string(&context.state_path).unwrap();
             assert!(!journal.contains("must-never-be-recorded"));assert!(!journal.contains("127.0.0.1"));
-            assert!(reserve(&context,&model,&body).is_err());
-            assert_eq!(transaction(&context,|state|Ok(state.calls)).unwrap(),1);
+            assert!(crate::resume_review(&context,&context.charter_sha256).is_ok());
         }
     }
     #[test]

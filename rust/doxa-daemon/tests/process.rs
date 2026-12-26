@@ -622,6 +622,12 @@ fn managed_worktree_conflict_refuses_to_start_in_original_checkout() {
     unsafe { libc::kill(non_git.id() as libc::pid_t, libc::SIGTERM); }
     wait_until(|| non_git.try_wait().unwrap().is_some());
 }
+/// The process a fixture named in `file` must end with its session.
+#[track_caller]
+fn assert_named_process_ends(file: &Path) {
+    let pid: i32 = fs::read_to_string(file).unwrap().trim().parse().unwrap();
+    wait_until(|| unsafe { libc::kill(pid, 0) } != 0);
+}
 fn supported_codex_fixture(body: &str) -> String {
     let placeholder = "__DOXA_SUPPORTED_CODEX_VERSION__";
     assert_eq!(body.matches(placeholder).count(), 1);
@@ -1511,6 +1517,74 @@ fn codex_clean_checkpoint_failure_overrides_success_and_preserves_dirty_resume_g
     assert!(String::from_utf8_lossy(&restart.stderr).contains("transcript is incomplete"));
 }
 
+/// With memory off there is nothing to review and Codex compacts. With memory on a review that fails
+/// still prevents it, but the turn has a known end and the session goes on.
+#[test]
+#[cfg(target_os = "linux")]
+fn automatic_codex_compaction_never_ends_the_session() {
+    for memory in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        for private in [dir.path(), home.as_path()] { fs::set_permissions(private, fs::Permissions::from_mode(0o700)).unwrap(); }
+        if !memory { fs::write(home.join("config.toml"), "lore = '0'\n").unwrap(); }
+        fs::write(dir.path().join("compaction-mode"), "hook").unwrap();
+        let codex = dir.path().join("codex-compaction-fixture");
+        executable(&codex, &supported_codex_fixture(include_str!("fixtures/codex_compaction_failure.py")));
+        // The reviewer of this helper always fails.
+        let mut process = Process::start_codex_appserver_with_review(dir.path(), &codex, false, true);
+        let (mut reader, mut socket) = process.connect();
+        assert_eq!(receive(&mut reader)["lore_enabled"], memory);
+        send(&mut socket, json!({"type":"attach","cursor":null}));
+        let mut reviews = 0;
+        for (id, fails) in [(1, false), (2, memory), (3, false)] {
+            send(&mut socket, json!({"type":"prompt","id":id,"text":"next step"}));
+            let done = loop {
+                let event = receive(&mut reader)["event"].clone();
+                if event["type"] == "lore_review_completed" { reviews += 1; }
+                if event["type"] == "turn_done" { break event["data"].clone(); }
+            };
+            assert_eq!(done["is_error"], fails, "memory {memory}, turn {id}: {done}");
+            assert!(done.get("resume_blocked").is_none(), "{done}");
+            if fails { assert!(done["error"].as_str().unwrap().contains("LORE review"), "{done}"); }
+        }
+        assert_eq!(reviews, 0, "no review took place");
+        let saved: Value = serde_json::from_slice(&fs::read(native_transcript(dir.path(), "codex-session.codex.json")).unwrap()).unwrap();
+        assert_eq!(saved["turn_incomplete"], false);
+        send(&mut socket, json!({"type":"call","id":4,"method":"stop","params":{}}));
+        wait_until(|| process.exited());
+    }
+}
+
+/// With memory off, LORE keeps nothing of the session and has nothing to review before Claude compacts.
+#[test]
+fn claude_compacts_with_memory_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir(&home).unwrap();
+    for private in [dir.path(), home.as_path()] { fs::set_permissions(private, fs::Permissions::from_mode(0o700)).unwrap(); }
+    fs::write(home.join("config.toml"), "lore = '0'\n").unwrap();
+    let script = dir.path().join("claude-compact.py");
+    claude_fixture(&script, "", r#"if frame['type']=='user':
+  root.joinpath('prompt').write_text(frame['message']['content'])
+  emit({'type':'control_request','request_id':'compact','request':{'subtype':'hook_callback','callback_id':'doxa_pre_compact','input':{}}})
+ elif frame['type']=='control_response' and frame['response']['request_id']=='compact':
+  delta('hook '+json.dumps(frame['response']['response'])+' ');result()
+"#);
+    let mut process = Process::start_claude(dir.path(), &script);
+    let (mut reader, mut socket) = process.connect();
+    assert_eq!(receive(&mut reader)["lore_enabled"], false);
+    send(&mut socket, json!({"type":"attach","cursor":null}));
+    for (id, text) in [(1, "a long session"), (2, "/compact")] {
+        send(&mut socket, json!({"type":"prompt","id":id,"text":text}));
+        assert_eq!(claude_receive_until(&mut reader, |f| f["event"]["type"] == "text_delta")["event"]["data"]["text"], "hook {} ", "{text}");
+        assert_eq!(claude_receive_until(&mut reader, |f| f["event"]["type"] == "turn_done")["event"]["data"]["is_error"], false, "{text}");
+        assert_eq!(fs::read_to_string(dir.path().join("prompt")).unwrap(), text);
+    }
+    send(&mut socket, json!({"type":"call","id":3,"method":"stop","params":{}}));
+    wait_until(|| process.exited());
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn codex_unsettled_compaction_preserves_first_cause_and_refuses_replay() {
@@ -2204,13 +2278,12 @@ fn interrupt_reaps_codex_process_group() {
     let dir = tempfile::tempdir().unwrap();
     let codex = dir.path().join("codex-fixture");
     let python = Path::new("python3");
-    let marker = dir.path().join("survived");
     let ready = dir.path().join("descendant-ready");
     executable(
         &codex,
         &format!(
-            "#!/bin/sh\ncat >/dev/null\necho '{{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}}'\nsh -c 'echo ready > {}; sleep 1; echo leaked > {}' &\nwait\n",
-            ready.display(), marker.display()
+            "#!/bin/sh\ncat >/dev/null\necho '{{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}}'\nsh -c 'echo $$ > {}; exec sleep 60' &\nwait\n",
+            ready.display()
         ),
     );
     let mut process = Process::start_codex(dir.path(), &codex, &python);
@@ -2236,12 +2309,12 @@ fn interrupt_reaps_codex_process_group() {
             replied = true;
         }
         if frame["event"]["type"] == "turn_done" {
-            assert_eq!(frame["event"]["data"]["is_error"], true);
+            // This provider never confirms, so nobody knows how the turn ended.
+            assert_eq!(frame["event"]["data"]["failure_category"], "cancelled_without_terminal_boundary");
             done = true;
         }
     }
-    thread::sleep(Duration::from_millis(1200));
-    assert!(!marker.exists(), "Codex descendant survived interruption");
+    assert_named_process_ends(&ready);
     let thread: Value = serde_json::from_slice(&fs::read(&thread_path).unwrap()).unwrap();
     assert_eq!(thread["thread_id"], "thread-1");
     assert_eq!(thread["turn_incomplete"], true);
@@ -2358,8 +2431,7 @@ fn sigterm_reaps_active_codex_process_group() {
     let codex = dir.path().join("codex-fixture");
     let python = Path::new("python3");
     let ready = dir.path().join("ready");
-    let marker = dir.path().join("survived");
-    executable(&codex, &format!("#!/bin/sh\ncat >/dev/null\nsh -c 'echo ready > {}; sleep 1; echo leaked > {}' &\nwait\n", ready.display(), marker.display()));
+    executable(&codex, &format!("#!/bin/sh\ncat >/dev/null\nsh -c 'echo $$ > {}; exec sleep 60' &\nwait\n", ready.display()));
     let mut process = Process::start_codex(dir.path(), &codex, &python);
     let (mut reader, mut socket) = process.connect();
     receive(&mut reader);
@@ -2372,11 +2444,7 @@ fn sigterm_reaps_active_codex_process_group() {
         libc::kill(process.child.id() as libc::pid_t, libc::SIGTERM);
     }
     wait_until(|| process.exited());
-    thread::sleep(Duration::from_millis(1200));
-    assert!(
-        !marker.exists(),
-        "Codex descendant survived daemon termination"
-    );
+    assert_named_process_ends(&ready);
     assert!(!process.registry.exists());
 }
 
@@ -2387,8 +2455,7 @@ fn registry_write_failure_reaps_active_codex_process_group() {
     let codex = dir.path().join("codex-fixture");
     let python = Path::new("python3");
     let ready = dir.path().join("ready");
-    let marker = dir.path().join("survived");
-    executable(&codex, &format!("#!/bin/sh\ncat >/dev/null\nsh -c 'echo ready > {}; sleep 1; echo leaked > {}' &\nwait\n", ready.display(), marker.display()));
+    executable(&codex, &format!("#!/bin/sh\ncat >/dev/null\nsh -c 'echo $$ > {}; exec sleep 60' &\nwait\n", ready.display()));
     let mut process = Process::start_codex(dir.path(), &codex, &python);
     let (mut reader, mut socket) = process.connect();
     receive(&mut reader);
@@ -2411,11 +2478,7 @@ fn registry_write_failure_reaps_active_codex_process_group() {
     send(&mut second_socket, json!({"type":"attach","cursor":null}));
     wait_until(|| process.exited());
     assert!(!process.child.try_wait().unwrap().unwrap().success());
-    thread::sleep(Duration::from_millis(1200));
-    assert!(
-        !marker.exists(),
-        "Codex descendant survived registry write failure"
-    );
+    assert_named_process_ends(&ready);
     assert_eq!(
         fs::read_to_string(&process.registry).unwrap(),
         "replacement"
@@ -2599,6 +2662,35 @@ echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"done"}}}
             send(socket, json!({"type":"call","id":3,"method":"stop","params":{}}));
             assert_eq!(claude_receive_until(reader, |row|row["id"]==3)["ok"], true);
             wait_until(||process.exited());
+        }
+    }
+
+    /// The memory switch, the spending limit and every default live in this
+    /// file. A daemon must not run as if it said nothing.
+    #[test]
+    fn a_config_that_cannot_be_read_stops_the_daemon_and_is_named() {
+        for (linked, reason) in [(true, "symbolic link"), (false, "line 2")] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let home = dir.path().join("home");
+            fs::create_dir(&home).unwrap();
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+            let config = home.join("config.toml");
+            if linked {
+                fs::write(dir.path().join("dotfiles.toml"), "lore = '0'\n").unwrap();
+                std::os::unix::fs::symlink(dir.path().join("dotfiles.toml"), &config).unwrap();
+            } else { fs::write(&config, "lore = '0'\n[projects\n").unwrap(); }
+            let mut child = daemon_command()
+                .args(["--runtime-dir", dir.path().to_str().unwrap(), "--cwd", dir.path().to_str().unwrap(),
+                    "--session-id", "unread-config", "--engine", "fixture", "--linger", "1"])
+                .stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+            wait_until(|| child.try_wait().unwrap().is_some() || dir.path().join("registry/unread-config.json").exists());
+            let started = child.try_wait().unwrap().is_none();
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            let shown = String::from_utf8_lossy(&output.stderr);
+            assert!(!started, "a daemon ran with settings it had not read");
+            assert!(shown.contains(config.to_str().unwrap()) && shown.contains(reason), "{shown}");
         }
     }
 
@@ -3779,9 +3871,12 @@ fn saved_inbound_direct_and_broadcast_peers_start_scrubbed_codex_turns() {
             sent_at: peer_now(), body: body.into(),
             from_repo: Some(dir.path().display().to_string()), kind,
         };
-        doxa_peers::delivery::send(&peer_socket, &frame(Some(kind.into()), "sk-ownedCanonicalFixtureSecret1234567890 body")).unwrap();
+        // Sessions of 2.0.0-beta.104 and earlier send IDs without hyphens.
+        let id = if kind == "direct" { doxa_peers::delivery::new_message_id() } else { "0123456789abcdef0123456789abcdef".into() };
+        doxa_peers::delivery::send_with_receipt_id(&peer_socket, &frame(Some(kind.into()), "sk-ownedCanonicalFixtureSecret1234567890 body"), &id).unwrap();
         let direct = receive(&mut reader);
         assert_eq!(direct["event"]["type"], "peer_message");
+        assert_eq!(direct["event"]["data"]["message_id"], id);
         assert_eq!(direct["event"]["data"]["wake_policy"], "enabled");
         let mut started = false;
         loop {
@@ -4372,6 +4467,141 @@ fn codex_provider_errors_settle_without_poisoning_the_durable_session() {
     }
 }
 
+fn codex_turn_done(reader: &mut BufReader<UnixStream>) -> Value {
+    claude_receive_until(reader, |row| row["event"]["type"] == "turn_done")["event"]["data"].clone()
+}
+/// The saved session opens again and its thread is still the same.
+fn codex_reopens(dir: &Path, codex: &Path) {
+    let mut resumed = Process::start_codex_appserver(dir, codex, Path::new("python3"), true);
+    let (mut reader, mut socket) = resumed.connect();
+    receive(&mut reader);
+    send(&mut socket, json!({"type":"attach","cursor":null}));
+    let mut frames = Vec::new();
+    let verified = codex_auto_rpc(&mut reader, &mut socket, 90, "verify_resume", json!({}), &mut frames);
+    assert_eq!((&verified["ok"], &verified["thread_id"]), (&json!(true), &json!("thread-auto")), "{verified}");
+    assert_eq!(codex_auto_rpc(&mut reader, &mut socket, 91, "stop", json!({}), &mut frames)["ok"], true);
+    wait_until(|| resumed.exited());
+}
+
+/// Codex confirms an interrupt with the end of the turn. After that the session goes on, whether
+/// Codex was working or an approval was waiting.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_interrupted_codex_session_goes_on_and_reopens() {
+    for scenario in ["working", "approval"] {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = codex_auto_fixture(dir.path(), scenario);
+        let requests = |method: &str| fs::read_to_string(dir.path().join("auto-rpcs.jsonl")).unwrap_or_default()
+            .matches(&format!("{{\"method\": \"{method}\"")).count();
+        let mut process = Process::start_codex_appserver(dir.path(), &codex, Path::new("python3"), false);
+        let (mut reader, mut socket) = process.connect();
+        receive(&mut reader);
+        send(&mut socket, json!({"type":"attach","cursor":null}));
+        send(&mut socket, json!({"type":"prompt","id":1,"text":"long task"}));
+        if scenario == "approval" { claude_receive_until(&mut reader, |row| row["event"]["type"] == "needs_input"); }
+        wait_until_with_timeout(CODEX_PREPARATION_TIMEOUT, || requests("turn/start") == 1);
+        send(&mut socket, json!({"type":"call","id":2,"method":"interrupt","params":{}}));
+        let interrupted = codex_turn_done(&mut reader);
+        assert_eq!((&interrupted["is_error"], &interrupted["error"]), (&json!(true), &json!("Codex turn interrupted")), "{scenario}: {interrupted}");
+        assert!(interrupted.get("resume_blocked").is_none(), "{scenario}: {interrupted}");
+        assert_eq!(interrupted["usage_complete"], false, "an answer that was cut off has no complete usage");
+        assert_eq!(requests("turn/interrupt"), 1, "{scenario}");
+        send(&mut socket, json!({"type":"prompt","id":3,"text":"go on"}));
+        let next = codex_turn_done(&mut reader);
+        assert_eq!(next["is_error"], false, "{scenario}: {next}");
+        assert_eq!((requests("thread/start"), requests("turn/start")), (1, 2), "{scenario}: same process and thread");
+        send(&mut socket, json!({"type":"call","id":4,"method":"stop","params":{}}));
+        wait_until(|| process.exited());
+        codex_reopens(dir.path(), &codex);
+    }
+}
+
+/// Stopping a session interrupts its turn in the same way, so it can be opened again.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_codex_session_stopped_during_a_turn_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let codex = codex_auto_fixture(dir.path(), "approval");
+    let mut process = Process::start_codex_appserver(dir.path(), &codex, Path::new("python3"), false);
+    let (mut reader, mut socket) = process.connect();
+    receive(&mut reader);
+    codex_auto_pending(&mut reader, &mut socket);
+    send(&mut socket, json!({"type":"call","id":2,"method":"stop","params":{}}));
+    wait_until(|| process.exited());
+    codex_reopens(dir.path(), &codex);
+}
+
+/// Codex can end while nobody uses it, for example killed for memory. No turn was running, so the
+/// next prompt starts it again on the same thread, and is sent once.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_codex_process_lost_while_idle_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let codex = codex_auto_fixture(dir.path(), "answers");
+    let log = || fs::read_to_string(dir.path().join("auto-rpcs.jsonl")).unwrap();
+    let mut process = Process::start_codex_appserver(dir.path(), &codex, Path::new("python3"), false);
+    let (mut reader, mut socket) = process.connect();
+    receive(&mut reader);
+    send(&mut socket, json!({"type":"attach","cursor":null}));
+    send(&mut socket, json!({"type":"prompt","id":1,"text":"first"}));
+    assert_eq!(codex_turn_done(&mut reader)["is_error"], false);
+    let pid: i32 = fs::read_to_string(dir.path().join("codex-pid")).unwrap().parse().unwrap();
+    unsafe { libc::kill(pid, libc::SIGKILL); }
+    // It stays a zombie until the daemon looks after it.
+    wait_until(|| fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| stat.contains(") Z ")));
+    send(&mut socket, json!({"type":"prompt","id":2,"text":"second"}));
+    let mut next = codex_turn_done(&mut reader);
+    if next["usage_source"] == "codex_not_sent" {
+        // The prompt met the process while it was ending. Nothing was sent, so it can be sent again.
+        send(&mut socket, json!({"type":"prompt","id":4,"text":"second"}));
+        next = codex_turn_done(&mut reader);
+    }
+    assert_eq!(next["is_error"], false, "{next}");
+    assert_eq!((log().matches("\"thread/resume\"").count(), log().matches("\"turn/start\"").count()), (1, 2), "{}", log());
+    send(&mut socket, json!({"type":"call","id":3,"method":"stop","params":{}}));
+    wait_until(|| process.exited());
+    codex_reopens(dir.path(), &codex);
+}
+
+/// A Codex that cannot start has received nothing. The session waits for a working one, with and
+/// without a history, and a spending limit counts nothing.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_failed_codex_start_leaves_the_session_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken = dir.path().join("codex-broken");
+    let codex = codex_auto_fixture(dir.path(), "answers");
+    let turns = || fs::read_to_string(dir.path().join("auto-rpcs.jsonl")).unwrap_or_default().matches("\"turn/start\"").count();
+    let mut process = Process::start_codex_appserver(dir.path(), &codex, Path::new("python3"), false);
+    let (mut reader, mut socket) = process.connect();
+    receive(&mut reader);
+    send(&mut socket, json!({"type":"attach","cursor":null}));
+    for round in 0..2 {
+        fs::write(&broken, "").unwrap();
+        if round == 1 {
+            let pid: i32 = fs::read_to_string(dir.path().join("codex-pid")).unwrap().parse().unwrap();
+            unsafe { libc::kill(pid, libc::SIGKILL); }
+            wait_until(|| fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| stat.contains(") Z ")));
+        }
+        for text in ["not delivered", "not delivered either"] {
+            send(&mut socket, json!({"type":"prompt","id":1,"text":text}));
+            let failed = codex_turn_done(&mut reader);
+            assert_eq!(failed["is_error"], true);
+            assert!(failed.get("resume_blocked").is_none(), "{failed}");
+            assert_eq!((&failed["usage_complete"], &failed["turn_input_tokens"], &failed["turn_output_tokens"]), (&json!(true), &json!(0), &json!(0)), "{failed}");
+        }
+        assert_eq!(turns(), round);
+        fs::remove_file(&broken).unwrap();
+        send(&mut socket, json!({"type":"prompt","id":2,"text":"delivered"}));
+        let done = codex_turn_done(&mut reader);
+        assert_eq!(done["is_error"], false, "round {round}: {done}");
+        assert_eq!(turns(), round + 1);
+    }
+    send(&mut socket, json!({"type":"call","id":3,"method":"stop","params":{}}));
+    wait_until(|| process.exited());
+    codex_reopens(dir.path(), &codex);
+}
+
 fn codex_auto_pending(reader: &mut BufReader<UnixStream>, socket: &mut UnixStream) -> String {
     send(socket, json!({"type":"attach","cursor":null}));
     send(socket, json!({"type":"prompt","id":1,"text":"synthetic auto fixture"}));
@@ -4505,9 +4735,10 @@ fn codex_peer_manual_and_midturn_auto_keep_review_until_idle_full_access() {
     let state=codex_auto_rpc(&mut reader,&mut socket,11,"get_state",json!({}),&mut frames);
     assert_eq!(state["pending_inputs"],json!([])); assert_eq!(state["running"],false);
     assert_eq!(codex_auto_rpc(&mut reader,&mut socket,12,"answer_needs_input",json!({"id":cancelled,"answer":{"decision":"allow"}}),&mut frames)["ok"],false);
-    // Cancellation keeps the canonical restart guard. A permission change
-    // cannot reset accounting/history uncertainty or replay an old tool.
-    assert_eq!(codex_auto_rpc(&mut reader,&mut socket,13,"set_permission_mode",json!({"mode":"full-access"}),&mut frames)["ok"],false);
+    // Codex confirmed the interrupt, so the session goes on. The old tool call
+    // stays unanswered, whatever the mode is now.
+    assert_eq!(codex_auto_rpc(&mut reader,&mut socket,13,"set_permission_mode",json!({"mode":"full-access"}),&mut frames)["ok"],true);
+    assert_eq!(fs::read_to_string(dir.path().join("peer-permission-results.jsonl")).unwrap().lines().count(),6);
     assert_eq!(codex_auto_rpc(&mut reader,&mut socket,14,"stop",json!({}),&mut frames)["ok"],true);
     wait_until(||process.exited());
 }

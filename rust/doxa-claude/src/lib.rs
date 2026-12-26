@@ -2,6 +2,7 @@
 pub mod cli;
 pub mod catalog;
 pub mod isolation;
+pub mod sign_in;
 pub use cli::{Cli, CliOptions};
 use std::io;
 #[derive(Debug)]

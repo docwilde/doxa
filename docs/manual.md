@@ -1758,6 +1758,8 @@ When DOXA or the Claude CLI is killed during a turn, nobody reports what the
 answer in progress cost. DOXA charges everything that had finished and holds
 back further turns, because the sum is no longer complete. `/usage accept` lets
 the session go on without counting the missing part. The ceiling stays as it is.
+A Router session reserves an upper bound before each request, so there the
+missing part stays counted with its reservation.
 
 #### On an engine that reports no dollars
 

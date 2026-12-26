@@ -132,7 +132,8 @@ impl CompactGate {
             if crate::compact_hook::executable_digest(&executable)?!=expected {return Err(io::Error::other("native carrier digest changed"));}
             Ok(expected)
         })().inspect_err(|_| {let _=fs::remove_file(&executable);})?;
-        let command = [executable.display().to_string(), "__codex-precompact".into(), manifest.display().to_string(), executable_digest.clone()]
+        let mode = if lore_enabled { "__codex-precompact" } else { "__codex-precompact-memory-off" };
+        let command = [executable.display().to_string(), mode.into(), manifest.display().to_string(), executable_digest.clone()]
             .iter().map(|s| shell_quote(s)).collect::<Vec<_>>().join(" ");
         let normalized = json!({"event_name":"pre_compact","matcher":MATCHER,"hooks":[{
             "type":"command","command":command,"timeout":HOOK_TIMEOUT,"async":false
@@ -176,11 +177,12 @@ impl CompactGate {
     pub fn isolate_hook(&mut self) -> io::Result<()> {
         let manifest = self.manifest.clone();
         let executable = fs::canonicalize(self.directory.join("native-carrier"))?;
+        let reviews = self.reviews();
         let broker = doxa_isolation::broker::HookBroker::start(move |event, _| {
-            let result = crate::compact_hook::review(&manifest, &event, |metadata| {
+            let result = if reviews { crate::compact_hook::review(&manifest, &event, |metadata| {
                 let deadline = std::time::Instant::now() + crate::review_worker::REVIEW_TIMEOUT;
                 crate::review_worker::review(&executable, metadata, "codex", crate::review_worker::REVIEW_TIMEOUT, || std::time::Instant::now() >= deadline)
-            }).unwrap_or(false);
+            }) } else { crate::compact_hook::allow_without_memory(&manifest, &event) }.unwrap_or(false);
             if result { json!({"continue":true,"suppressOutput":true}) }
             else { json!({"continue":false,"suppressOutput":true,"stopReason":"DOXA host LORE review did not complete; compaction blocked"}) }
         })?;
@@ -264,6 +266,8 @@ impl CompactGate {
         // Keep this exact open inode alive through exec, even if its path moves.
         Ok(file)
     }
+    /// Whether LORE reviews before a compaction. With memory off it does not.
+    pub fn reviews(&self) -> bool { self.descriptor["lore_enabled"] == true }
     pub fn verified(&self) -> bool { self.verified && self.descriptor["provider_thread"].is_string() }
     pub fn hook_key(&self) -> &str { HOOK_KEY }
     /// Only the DOXA session-flags command contributes review authorization.

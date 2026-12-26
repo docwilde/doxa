@@ -11,13 +11,14 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 /// Resolve the session memory switch with Python's env > config precedence.
 /// Empty environment values fall back to the config row; only explicit false
-/// values disable memory. Scrubbing and transcripts remain available.
+/// values disable memory, or a config that may hold one but cannot be read.
+/// Scrubbing and transcripts remain available.
 pub fn lore_enabled_default() -> bool {
     let raw = std::env::var("DOXA_LORE").ok().filter(|value| !value.trim().is_empty())
         .or_else(|| {
             let home = std::env::var_os("DOXA_HOME").filter(|value| !value.is_empty()).map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|value| PathBuf::from(value).join(".doxa")))?;
-            let table = load_config(&home.join("config.toml"));
+            let Ok(table) = load_config_checked(&home.join("config.toml")) else { return Some("0".into()); };
             table.get("lore").and_then(|value| match value {
                 toml::Value::String(value) => Some(value.clone()),
                 toml::Value::Boolean(value) => Some(value.to_string()),
@@ -240,15 +241,25 @@ pub fn load_config(path: &Path) -> toml::Table {
     load_config_checked(path).unwrap_or_default()
 }
 
-/// Mutation callers must distinguish an absent file from malformed or unsafe
-/// existing state, rather than overwriting it with an empty table.
+/// Only an absent file means defaults. Whoever starts a session or changes the
+/// file must learn that existing settings could not be read, and why.
 pub fn load_config_checked(path: &Path) -> io::Result<toml::Table> {
-    let raw = match read_bounded_regular(path, MAX_CONFIG_BYTES) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(toml::Table::new()),
-        Err(error) => return Err(error),
-    };
-    parse_config(&raw)
+    match read_bounded_regular(path, MAX_CONFIG_BYTES).and_then(|raw| parse_config(&raw)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(error) => Err(io::Error::new(error.kind(), format!("cannot use {}: {}", path.display(), config_problem(path, &error)))),
+        table => table,
+    }
+}
+
+fn config_problem(path: &Path, error: &io::Error) -> String {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => "it is a symbolic link; put the file itself there".into(),
+        Ok(meta) if !meta.is_file() => "it is not a regular file".into(),
+        Ok(meta) if meta.nlink() > 1 => "it has a second hard link; put a copy there".into(),
+        Ok(meta) if meta.len() > MAX_CONFIG_BYTES => "it is larger than 1 MiB".into(),
+        // A syntax error quotes the line. Name only its place.
+        _ => error.to_string().lines().next().unwrap_or("unreadable").into(),
+    }
 }
 
 /// Parse config bytes whose descriptor and ownership a caller already checked.

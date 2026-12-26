@@ -39,9 +39,9 @@ against the frozen guard; Jev additionally uses its documented distribution
 formula. Ties fall back. Neither score certifies worker quality.
 
 Both services share bounded requests, deadlines, durable reservations and the
-configured fallback. Unreported usage retains its reservation and prevents
-worker execution until accounting is reconciled. There is no automatic paid
-retry or service switch. Coverage uses local HTTP fixtures; live comparative
+configured fallback. When a call does not report its usage, its reservation
+counts as spent and the configured fallback does the work. There is no automatic
+paid retry or service switch. Coverage uses local HTTP fixtures; live comparative
 quality and latency evaluation remains open.
 
 ## Start and control a session
@@ -253,28 +253,40 @@ selected worker provider.
 When no Jev HTTP call is attempted, a missing Jev credential, exhausted routing
 allowance or a single eligible target can use the eligible fallback. Pinning
 skips Jev. A verified low-confidence result can also fall back with known usage.
-An attempted HTTP call without complete verifiable usage leaves accounting
-unknown: worker execution and subsequent turns are withheld. Timeouts, invalid
-answers and outages must not be assumed to be free or safe to retry.
+A timeout, an invalid answer or an outage is not assumed to be free: the
+reservation of that call counts as spent, the call is not repeated, and the
+fallback takes the turn. An interrupt during the call ends only that turn.
 
 The session journal records reservations before calls and retains them on
-failure or cancellation. The tracked USD session budget combines Jev and direct
-API worker holds;
+failure or cancellation. A failed or interrupted worker turn keeps its whole
+reservation counted, because its real cost is unknown, and the session goes on.
+A reservation is an upper bound for every request the turn may send, so under a
+small ceiling a few failed turns can use up the allowance.
+
+Three cases hold a session with a ceiling back: a process that ended during a
+request, reported usage above the reservation, and a journal that could not be
+saved. `/usage accept` lets it go on. The amounts stay counted and the ceiling
+stays as it is. A session without a ceiling is held back only while its journal
+cannot be saved.
+
+The tracked USD session budget combines Jev and direct API worker holds;
 the fixed-price `BudgetHost` wrapper is not used for router sessions. Worker
 holds conservatively cover up to 25 bounded requests and the aggregate output
 allowance. Displayed aggregate cost combines reported Jev usage and worker
-estimates at the checked upper rates; retained reservations are shown separately.
+estimates at the checked upper rates, plus the reservations of requests that
+never reported their usage. The billing record also lists those separately.
 Token-based estimates and conservative reservations are not billed tier or invoice facts.
 
 A reviewed `cli_account` config explicitly excludes unknown CLI provider charges
 from that tracked allowance. Mixed-session telemetry labels the estimate
 `Router/API · CLI ?` on CLI turns, later API turns and reattach: provider CLI charge
 and total charge stay unknown, never zero. Complete observed CLI token usage is
-tracked separately. Interrupted, missing or inconsistent usage/model/source
-proof retains the pending worker binding and blocks future work/resume replay.
+tracked separately. A turn with interrupted, missing or inconsistent
+usage/model/source proof is reported as failed and stays out of the conversation.
+It is not repeated, and the session goes on. Its tools may already have made
+changes.
 There is no all-in dollar ceiling or affordability claim for CLI account workers.
-An interrupted/incomplete journal pauses further work rather than replaying an
-uncertain turn.
+An interrupted turn is never replayed from the journal.
 
 ## Reviewed managed compaction
 
@@ -287,7 +299,8 @@ the reviewed managed summary. Compaction makes no Jev selection call
 and changes neither Auto/the pin nor the last ordinary routing status.
 
 The host requires completed LORE review of the canonical source before sending
-a bounded summary request. Disabled or unavailable review, stale source proof,
+a bounded summary request. With memory off there is nothing to review, and the
+summary runs without it. Disabled or unavailable review, stale source proof,
 ineligible target and budget refusal stop before a summary HTTP request. A
 verified managed summary becomes separate context for subsequent turns; the
 canonical messages and transcript originals remain intact.
@@ -311,8 +324,7 @@ restores that record from billing telemetry. Summary source/content and
 credentials are not included in those status rows. Summary usage is charged
 against the durable aggregate allowance and included in the session estimate,
 even when a known-usage summary is rejected. An attempted summary with missing
-usage retains its reservation and blocks further work; retry or resume does
-not clear accounting uncertainty. Admission saves the exact summary target,
+usage keeps its reservation counted and the old context in place. Admission saves the exact summary target,
 request hash and canonical source proof before HTTP, so interrupted work retains
 that binding in the durable journal. Recovered summary context must still match
 its canonical source prefix. A canonical source mismatch is sticky for the live

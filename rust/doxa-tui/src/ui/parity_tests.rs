@@ -8,6 +8,8 @@ use super::*;
         terminal.draw(|frame| app.draw(frame)).unwrap();
         terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect()
     }
+    /// The request was in sight, and the keyboard quiet, for long enough.
+    fn read_request(app: &mut App) { paint(app); app.pass_request_pause(); }
     fn click(app: &mut App, column: u16, row: u16) {
         app.handle(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left),
             column, row, modifiers: KeyModifiers::NONE }));
@@ -361,8 +363,13 @@ use super::*;
         app.groups[0].tabs = vec!["s".into()];
         app.input = "saved draft".into();
         let data = json!({"id":"r","kind":"ask_user","questions":[{"id":"stable","question":"What?","options":[]}]});
+        app.handle(Event::Resize(100, 30));
         app.input_requests.push(InputRequest::from_event("s", &data).unwrap());
+        // The draft keeps the keyboard until Tab moves on to the question.
+        read_request(&mut app);
+        app.handle(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
         app.handle(Event::Paste("héllo".into()));
+        read_request(&mut app);
         app.handle(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
         assert_eq!(app.input, "saved draft");
         assert_eq!(app.pending_answers[0].2["answers"]["stable"], "héllo");
@@ -422,6 +429,8 @@ use super::*;
         app.handle(Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
         assert!(app.pending_answers.is_empty());
         app.groups[0].active = 0;
+        app.input.clear();
+        read_request(&mut app);
         click(&mut app, menu.x + 2, row);
         assert_eq!(app.pending_answers, vec![("s".into(), "r".into(), json!({"decision":"deny"}))]);
         click(&mut app, menu.x + 2, menu.y + 1);
@@ -448,6 +457,7 @@ use super::*;
         }
         assert!(app.input_requests[0].review_complete.get());
         let menu = app.active_chooser_rect().unwrap();
+        read_request(&mut app);
         click(&mut app, menu.x + 2, menu.y + 1);
         assert_eq!(app.pending_answers[0].2, json!({"decision":"allow"}));
         app.pending_answers.clear();

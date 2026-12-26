@@ -63,10 +63,15 @@ fn complete_provider_source(bytes: &[u8], proof: &Value) -> bool {
         && proof["sha256"].as_str() == Some(format!("{:x}", Sha256::digest(bytes)).as_str())
 }
 
+/// Whether the event is a compaction of the thread this session is bound to.
+fn own_compaction(manifest: &Value, event: &Value) -> bool {
+    crate::codex_compact::descriptor_contract(manifest) && event["hook_event_name"] == "PreCompact"
+        && matches!(event["trigger"].as_str(),Some("auto" | "manual"))
+        && manifest["provider_thread"].as_str().is_some_and(|thread| !thread.is_empty()) && event["session_id"] == manifest["provider_thread"]
+}
+
 pub(crate) fn review_job_for_manifest(manifest: &Value, event: &Value) -> io::Result<Option<ReviewJob>> {
-    if !crate::codex_compact::descriptor_contract(manifest) || event["hook_event_name"] != "PreCompact"
-        || !matches!(event["trigger"].as_str(),Some("auto" | "manual"))
-        || manifest["provider_thread"].as_str().is_none_or(str::is_empty) || event["session_id"] != manifest["provider_thread"]
+    if !own_compaction(manifest, event)
         || manifest["lore_enabled"] != true || crate::review_worker::review_disabled() { return Ok(None); }
     let isolation = doxa_isolation::codex_review_scope()?;
     review_job_for_scope(manifest, event, isolation.as_ref())
@@ -181,6 +186,14 @@ impl ReviewJob {
     }
 }
 
+/// With memory off, LORE keeps nothing of the session and has nothing to
+/// review. The caller knows that from its own pinned command or memory: the
+/// file alone could have been changed to avoid a review.
+pub fn allow_without_memory(manifest_path: &Path, event: &Value) -> io::Result<bool> {
+    let manifest: Value = serde_json::from_slice(&safe_read(manifest_path, MAX_INPUT)?.0)?;
+    Ok(manifest["lore_enabled"] == false && own_compaction(&manifest, event))
+}
+
 pub fn review(manifest_path: &Path, event: &Value, mut worker: impl FnMut(&Value) -> io::Result<bool>) -> io::Result<bool> {
     let Some(job) = review_job(manifest_path, event)? else { return Ok(false) };
     Ok(worker(&job.metadata)? && job.unchanged()?)
@@ -206,12 +219,13 @@ fn read_input(deadline: Instant) -> io::Result<Vec<u8>> {
 
 /// Native daemon dispatch handler. Expected errors always produce blocking JSON
 /// with exit status zero before Codex's 240 second command timeout.
-pub fn hook_main(manifest: &Path, expected_digest: &str) -> Value {
+pub fn hook_main(manifest: &Path, expected_digest: &str, memory_off: bool) -> Value {
     let result = std::panic::catch_unwind(|| -> io::Result<bool> {
         let deadline = Instant::now() + Duration::from_secs(210);
         let executable = fs::canonicalize(std::env::current_exe()?)?;
         if executable_digest(&executable)? != expected_digest { return Ok(false); }
         let event: Value = serde_json::from_slice(&read_input(deadline)?)?;
+        if memory_off { return allow_without_memory(manifest, &event); }
         review(manifest, &event, |metadata| {
             let remaining = deadline.saturating_duration_since(Instant::now()).min(crate::review_worker::REVIEW_TIMEOUT);
             crate::review_worker::review(&executable,metadata,"codex",remaining,|| Instant::now() >= deadline)
@@ -408,8 +422,14 @@ mod tests {
         let event = json!({"hook_event_name":"PreCompact","trigger":"manual","session_id":"provider-thread","transcript_path":transcript});
         assert!(review(&manifest,&event,|metadata| { assert_eq!(metadata["expected_source"]["size"],raw.len()); Ok(true) }).unwrap());
         assert!(!review(&manifest,&event,|_| { fs::write(&transcript,format!("{}\n{{}}",String::from_utf8_lossy(raw))).unwrap(); Ok(true) }).unwrap());
-        let mut forged = event; forged["session_id"] = json!("foreign");
+        let mut forged = event.clone(); forged["session_id"] = json!("foreign");
         assert!(!review(&manifest,&forged,|_| panic!("must not review foreign session")).unwrap());
+        assert!(!allow_without_memory(&manifest,&event).unwrap(),"memory is on in this file");
+        let mut off:Value=serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();off["lore_enabled"]=json!(false);
+        fs::write(&manifest,off.to_string()).unwrap();
+        assert!(allow_without_memory(&manifest,&event).unwrap());
+        assert!(!allow_without_memory(&manifest,&forged).unwrap());
+        assert!(!review(&manifest,&event,|_| panic!("nothing to review")).unwrap(),"the file alone never replaces a review");
     }
     #[test]
     fn native_manual_review_failures_never_authorize_an_owned_snapshot() {

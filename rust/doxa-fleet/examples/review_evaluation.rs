@@ -200,7 +200,7 @@ fn run_cases(plan: &Plan, file: &mut fs::File, mut evaluate: impl FnMut(&Context
                 json!({"case_id":case.id,"role":case.role,"status":"stopped","error":reason,"failure_category":failure_category,
                     "request_sha256":fleet::hash(&case.request)?,"wall_ms":started.elapsed().as_millis(),
                     "calls":after.calls,"reserved_usd":after.reserved_usd,"known_estimated_usd":after.actual_estimated_usd,
-                    "accounting_unknown":after.accounting_unknown,"automatic_retry":false})
+                    "accounting_unknown":true,"automatic_retry":false})
             }
         };
         serde_json::to_writer(&mut *file, &row)?; file.write_all(b"\n")?; file.sync_all()?;
@@ -223,6 +223,8 @@ fn summary(plan: &Plan, results: &[Value], observed: &State) -> Value {
     }
     let mut times:Vec<u64> = results.iter().filter_map(|row|row["result"]["latency_ms"].as_u64()).collect();times.sort_unstable();
     let percentile=|p:usize| if times.is_empty(){None}else{Some(times[(times.len()*p).div_ceil(100)-1])};
+    // A stopped case has a reservation but no reported usage.
+    let unknown=observed.accounting_unknown || results.iter().any(|row|row["status"]=="stopped");
     json!({"version":1,"origin":"synthetic","label_source":PROVENANCE,"model":MODEL,
         "plan_sha256":fleet::hash(plan).ok(),"planned_cases":plan.cases.len(),"attempted_cases":results.len(),
         "completed_cases":results.iter().filter(|row|row["status"]=="observed").count(),
@@ -232,8 +234,8 @@ fn summary(plan: &Plan, results: &[Value], observed: &State) -> Value {
         "latency":{"p50_ms":percentile(50),"p95_ms":percentile(95)},"calls":observed.calls,
         "maximum_reserved_usd":plan.maximum_reserved_usd,"reserved_usd":observed.reserved_usd,
         "known_estimated_subtotal_usd":observed.actual_estimated_usd,
-        "total_cost_status":if observed.accounting_unknown{"UNKNOWN"}else{"estimated_from_reported_usage"},
-        "accounting_unknown":observed.accounting_unknown,"automatic_retry":false,"acceptance_gate_passed":false,
+        "total_cost_status":if unknown{"UNKNOWN"}else{"estimated_from_reported_usage"},
+        "accounting_unknown":unknown,"automatic_retry":false,"acceptance_gate_passed":false,
         "note":"Machine-authored synthetic challenge only. No independent human labels, real-message calibration, live host evidence or population accuracy claim. No runtime policy enabled."})
 }
 fn run(directory: &Path, expected_hash: &str) -> io::Result<()> {
@@ -319,7 +321,7 @@ mod tests {
         let dir=directory();let plan=frozen_plan(dir.path()).unwrap();
         let mut file=create_private(&dir.path().join("test-results.jsonl"),&json!({"fixture":true})).unwrap();
         let mut calls=0;let rows=run_cases(&plan,&mut file,|context,_| {
-            calls+=1;fleet::transaction(context,|state|{state.calls+=1;state.reserved_usd=0.005;state.accounting_unknown=true;Ok(())})?;
+            calls+=1;fleet::transaction(context,|state|{state.calls+=1;state.reserved_usd=0.005;Ok(())})?;
             Err(invalid("synthetic transport failed"))
         }).unwrap();
         assert_eq!(calls,1);assert_eq!(rows.len(),1);assert_eq!(rows[0]["accounting_unknown"],true);

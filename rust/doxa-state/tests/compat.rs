@@ -146,6 +146,50 @@ fn config_precedence_and_parse_failure() {
 }
 
 #[test]
+fn an_unusable_config_names_the_file_and_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, other) = (dir.path().join("config.toml"), dir.path().join("other.toml"));
+    assert!(load_config_checked(&path).unwrap().is_empty());
+    let problem = |reason: &str| {
+        let shown = load_config_checked(&path).unwrap_err().to_string();
+        assert!(shown.contains(path.to_str().unwrap()) && shown.contains(reason), "{shown}");
+        shown
+    };
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    problem("symbolic link");
+    fs::write(&other, "lore = '0'\n").unwrap();
+    problem("symbolic link");
+    fs::remove_file(&path).unwrap();
+    fs::hard_link(&other, &path).unwrap();
+    problem("hard link");
+    fs::remove_file(&other).unwrap();
+    assert_eq!(load_config_checked(&path).unwrap()["lore"].as_str(), Some("0"));
+    fs::write(&path, "one = 1\nprivate = 'value\n").unwrap();
+    assert!(!problem("line 2").contains("value"));
+}
+
+/// Settings that cannot be read might say that memory is off.
+#[test]
+fn an_unusable_config_never_turns_memory_on() {
+    if std::env::var_os("DOXA_TEST_LORE_SWITCH").is_some() {
+        println!("memory={}", lore_enabled_default());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let memory = |lore: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "an_unusable_config_never_turns_memory_on", "--nocapture"])
+            .env("DOXA_TEST_LORE_SWITCH", "1").env("DOXA_HOME", dir.path()).env("DOXA_LORE", lore).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).contains("memory=true")
+    };
+    assert!(memory(""), "no config means defaults");
+    std::os::unix::fs::symlink(dir.path().join("dotfiles.toml"), &path).unwrap();
+    assert!(!memory(""));
+    assert!(memory("1"), "an explicit environment value needs no config");
+}
+
+#[test]
 fn checked_config_update_preserves_future_values_and_refuses_bad_source() {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();

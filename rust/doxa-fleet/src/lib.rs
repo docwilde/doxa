@@ -46,6 +46,8 @@ pub struct ReviewConfig {
 impl Default for ReviewConfig { fn default() -> Self { Self { supervisor:None, supervisor_mode:Mode::Enforce, message_judge:None, message_mode:Mode::Off, budget_usd:0.0, max_calls:200, interval_s:60, input_usd_per_million:100.0, output_usd_per_million:100.0, risk_threshold:0.5, strict_unavailable:false } } }
 impl ReviewConfig {
     pub fn enabled(&self) -> bool { self.supervisor.is_some() || self.message_mode != Mode::Off }
+    /// A run whose reviewers only observe can go on without them.
+    fn enforced(&self) -> bool { self.supervisor.is_some() && self.supervisor_mode == Mode::Enforce || self.message_mode == Mode::Enforce }
     pub fn validate(&self) -> io::Result<()> {
         if self.enabled() && (!self.budget_usd.is_finite() || self.budget_usd <= 0.0 || self.budget_usd > 1_000_000.0) { return Err(invalid("independent fleet review requires a finite positive review budget")); }
         if self.message_mode != Mode::Off && self.message_judge.is_none() { return Err(invalid("message review requires a selected judge")); }
@@ -478,5 +480,5 @@ pub fn apply_supervisor(context:&Context,result:Result<SupervisorVerdict,String>
 }
 pub fn resume_review(context:&Context,expected_hash:&str)->io::Result<State>{
     context.validate()?;if expected_hash!=context.charter_sha256{return Err(invalid("human resume requires the reviewed charter hash"));}
-    transaction_existing(context,|state|{if state.isolation_change.is_some(){return Err(invalid("isolation change is incomplete; resume withheld"));}if state.accounting_unknown{return Err(invalid("review spend is unknown; reconcile before resume"));}if state.reserved_usd>=context.review.budget_usd||state.calls>=context.review.max_calls{return Err(invalid("review budget exhausted"));}state.paused=false;state.reason.clear();record(state,json!({"event":"human_resume","charter_sha256":expected_hash,"at":unix_now()}));Ok(state.clone())})
+    transaction_existing(context,|state|{if state.isolation_change.is_some(){return Err(invalid("isolation change is incomplete; resume withheld"));}if state.accounting_unknown{return Err(invalid("a review spent more than its reservation; stop this run"));}if context.review.enforced()&&(state.reserved_usd>=context.review.budget_usd||state.calls>=context.review.max_calls){return Err(invalid("review budget exhausted"));}state.paused=false;state.reason.clear();record(state,json!({"event":"human_resume","charter_sha256":expected_hash,"at":unix_now()}));Ok(state.clone())})
 }

@@ -53,9 +53,10 @@ read-only snapshot queries and no background store operation.
 
 ## Retiring a fleet with unknown review spend
 
-`accounting_unknown` is sticky by design: `resume_review` refuses to clear it,
-failed reservations remain in the original journal, and Stop remains
-available. DOXA has no operation that attaches external settlement evidence or
+`accounting_unknown` is sticky by design. A review sets it when its reported
+usage exceeds its reservation. Up to beta.104 a failed review call set it too,
+and such a journal keeps it. `resume_review` refuses to clear it, reservations
+remain in the original journal, and Stop remains available. DOXA has no operation that attaches external settlement evidence or
 reconciles a past reservation. Do not edit the journal or resume that run.
 
 The supported conservative retirement/replacement procedure is:

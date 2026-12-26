@@ -257,6 +257,192 @@ mod tests {
     }
     fn prompt(host:&RouterHost,text:&str)->Vec<Value> {let mut events=Vec::new();host.prompt(text,&mut|event|events.push(event));events}
 
+    /// A saved conversation of short turns, as a direct session leaves it behind.
+    fn saved_turns(env:&Env,engine:&str,model:&str,id:&str,turns:usize) {
+        let mut lore=doxa_lore::LoreClient::open(Duration::from_secs(5)).unwrap();
+        let (projects,slug)=lore.transcript_identity(&env.cwd().to_string_lossy()).unwrap();
+        let store=doxa_transcript::TranscriptStore::new(&projects,&slug,id).unwrap();
+        let mut history=Vec::new();
+        for turn in 0..turns {
+            for (role,text) in [("user",format!("question {turn}")),("assistant",format!("answer {turn}"))] {
+                let content=if role=="user" {json!(text)}else{json!([{"type":"text","text":text}])};
+                store.try_append(json!({"type":role,"sessionId":id,"message":{"role":role,"content":content}}),engine,|text|Ok(text.to_owned())).unwrap();
+                history.push(json!({"role":role,"content":text}));
+            }
+        }
+        store.try_write_vendor_messages(engine,model,&history,|text|Ok(text.to_owned())).unwrap();
+    }
+
+    #[test]
+    fn a_full_direct_conversation_is_refused_unbilled_and_compact_makes_room() {
+        let env=Env::new();
+        let server=Server::new(|method,body|if method=="GET" {catalog()} else {worker(body,false)});
+        saved_turns(&env,"glm","glm-5.3-flash","full",254);
+        let host=super::vendor_host::VendorHost::new(doxa_vendors::Vendor::Glm,"glm-5.3-flash".into(),"high".into(),&env.cwd(),"full",true,Some(server.endpoint.clone())).unwrap();
+        let run=|text:&str|{let mut events=Vec::new();host.prompt(text,&mut|event|events.push(event));events.pop().unwrap()["data"].clone()};
+        assert_eq!(run("the last one that fits")["is_error"],false);
+        assert_eq!(server.bodies().len(),1);
+        for _ in 0..2 {
+            let refused=run("one more");
+            assert_eq!(refused["failure_category"],"history_limit","{refused}");
+            assert!(refused["error"].as_str().unwrap().contains("/compact"),"{refused}");
+            assert_eq!((&refused["prompt_tokens"],&refused["completion_tokens"],&refused["usage_complete"]),(&json!(0),&json!(0),&json!(true)),"nothing was sent, so nothing is unknown");
+        }
+        assert_eq!(server.bodies().len(),1,"a refused prompt must not reach the provider");
+        // Memory is off here: there is nothing to review.
+        let compacted=run("/compact");
+        assert_eq!((&compacted["is_error"],&compacted["reviewed"]),(&json!(false),&json!(false)),"{compacted}");
+        assert_eq!(run("and on")["is_error"],false);
+        assert_eq!(server.bodies().len(),3);
+        host.shutdown();
+    }
+
+    #[test]
+    fn a_full_router_conversation_is_refused_before_the_decision_call() {
+        let env=Env::new();
+        let server=Server::new(|method,body|if method=="GET" {catalog()} else if body["model"]==doxa_router::JEV_MODEL {choice(body,"glm")} else {worker(body,false)});
+        make_host(&env,config(),&server,false,Some(2.0)).shutdown();
+        let messages=env.root.path().join("projects");
+        for project in fs::read_dir(&messages).unwrap() {let _=fs::remove_file(project.unwrap().path().join("routed.messages.json"));}
+        saved_turns(&env,"router","router-conversation-v1","routed",255);
+        let host=make_host(&env,config(),&server,true,Some(2.0));
+        let refused=prompt(&host,"one more").pop().unwrap();
+        assert_eq!(refused["type"],"turn_refused");
+        assert!(refused["data"]["message"].as_str().unwrap().contains("/compact"),"{refused}");
+        assert!(server.bodies().is_empty(),"no decision and no worker request");
+        assert_eq!(host.billing_snapshot().unwrap()["budget"]["accounting_unknown"],false);
+        host.shutdown();
+    }
+
+    /// The service answers too late, or the user presses Esc during the call. Nobody says what it
+    /// cost, so its reservation counts, and the session goes on. Nothing is asked twice.
+    #[test]
+    fn a_slow_or_interrupted_decision_call_counts_its_reservation_and_the_session_goes_on() {
+        for interrupt in [false,true] {
+            let env=Env::new();let mut first=true;
+            let server=Server::new(move|method,body| {
+                if method=="GET" {return catalog();}
+                if body["model"]!=doxa_router::JEV_MODEL {return worker(body,false);}
+                let mut reply=choice(body,"glm");if first {first=false;reply.2=Duration::from_millis(1500);}reply
+            });
+            let decisions=|server:&Server|server.bodies().iter().filter(|body|body["model"]==doxa_router::JEV_MODEL).count();
+            let mut cfg=config();cfg.deadline_ms=if interrupt {10_000} else {1000};
+            let host=Arc::new(make_host(&env,cfg.clone(),&server,false,Some(2.0)));
+            let running=host.clone();let turn=std::thread::spawn(move||prompt(&running,"first task"));
+            if interrupt {
+                let deadline=Instant::now()+Duration::from_secs(5);
+                while decisions(&server)==0 {assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(2));}
+                host.call("interrupt",&json!({})).unwrap();
+            }
+            let one=turn.join().unwrap().pop().unwrap();
+            let router=env.state()["router"].clone();
+            assert!(router["reserved_usd_micros"].as_u64().unwrap()>0);
+            assert_eq!(router["actual_usd_micros"],router["reserved_usd_micros"],"the reservation counts as spent");
+            assert_eq!(decisions(&server),1,"the call is not repeated");
+            if interrupt {
+                assert_eq!(one["type"],"turn_refused","{one}");assert_eq!(server.bodies().len(),1,"no worker after Esc");
+            } else {
+                assert_eq!((&one["type"],&one["data"]["is_error"]),(&json!("turn_done"),&json!(false)),"{one}");
+                assert_eq!(one["data"]["routing"]["target_id"],"ds","the configured fallback does the work");
+                assert_eq!(one["data"]["routing"]["fallback_reason"],"unavailable");
+                assert!(one["data"]["cost_usd"].as_f64().unwrap()>router["reserved_usd_micros"].as_u64().unwrap() as f64/1_000_000.0,"{one}");
+            }
+            assert_eq!(host.billing_snapshot().unwrap()["budget"]["accounting_unknown"],false);
+            let done=|host:&RouterHost,text:&str| {let last=prompt(host,text).pop().unwrap();assert_eq!((&last["type"],&last["data"]["is_error"]),(&json!("turn_done"),&json!(false)),"{last}");last};
+            assert_eq!(done(&host,"second task")["data"]["routing"]["target_id"],"glm");
+            host.call("set_model",&json!({"model":"ds"})).unwrap();done(&host,"third task");
+            host.shutdown();drop(host);
+            let resumed=make_host(&env,cfg,&server,true,Some(2.0));done(&resumed,"after restart");
+            assert_eq!(decisions(&server),2);resumed.shutdown();
+        }
+    }
+
+    /// The connection ends in the middle of the second answer of a turn.
+    #[test]
+    fn a_cut_worker_answer_counts_its_reservation_and_the_session_goes_on() {
+        for ceiling in [None,Some(4.0)] {
+            let env=Env::new();let mut step=0;
+            let server=Server::new(move|method,body| {
+                if method=="GET" {return catalog();}
+                step+=1;
+                match step {
+                    1=>worker(body,true),
+                    2=>("text/event-stream".into(),format!("data: {}\n\n",json!({"model":body["model"],"choices":[{"delta":{"content":"partial"}}]})),Duration::ZERO),
+                    _=>worker(body,false),
+                }
+            });
+            let host=make_host(&env,config(),&server,false,ceiling);
+            host.call("set_model",&json!({"model":"glm"})).unwrap();
+            let first=prompt(&host,"Read visible.txt").pop().unwrap();
+            assert_eq!(first["data"]["is_error"],true);assert!(first["data"]["cost_usd"].is_null(),"what this turn cost is not known: {first}");
+            let held=env.state()["worker"]["retained_reservation_usd_micros"].as_u64().unwrap();assert!(held>0);
+            assert_eq!(first["data"]["session_cost_usd"],json!(held as f64/1_000_000.0),"the sum counts the reservation");
+            assert_eq!(first["data"]["accounting_unknown"],false);assert_eq!(server.bodies().len(),2);
+            assert!(host.call("accept_unknown_spend",&json!({})).unwrap_err().contains("No cost is missing"));
+            assert_eq!(prompt(&host,"go on").pop().unwrap()["data"]["is_error"],false);
+            assert_eq!(env.state()["worker"]["retained_reservation_usd_micros"],held);
+            host.shutdown();drop(host);
+            let resumed=make_host(&env,config(),&server,true,ceiling);
+            assert_eq!(prompt(&resumed,"and on").pop().unwrap()["data"]["is_error"],false);
+            assert_eq!(server.bodies().len(),4);resumed.shutdown();
+        }
+    }
+
+    /// The process ended during a decision call. Only a ceiling holds the session back, until the user accepts it.
+    #[test]
+    fn a_crash_blocks_only_under_a_ceiling_until_the_user_accepts_it() {
+        for ceiling in [None,Some(2.0)] {
+            let env=Env::new();
+            let server=Server::new(|method,body|if method=="GET" {catalog()} else if body["model"]==doxa_router::JEV_MODEL {choice(body,"glm")} else {worker(body,false)});
+            make_host(&env,config(),&server,false,ceiling).shutdown();
+            let mut state=env.state();state["incomplete"]=json!(true);
+            state["router"]["calls"]=json!(1);state["router"]["reserved_usd_micros"]=json!(700);
+            fs::write(env.journal(),state.to_string()).unwrap();
+            let host=make_host(&env,config(),&server,true,ceiling);
+            if ceiling.is_some() {
+                let refused=prompt(&host,"next").pop().unwrap();assert_eq!(refused["type"],"turn_refused");
+                assert!(refused["data"]["message"].as_str().unwrap().contains("/usage accept"),"{refused}");
+                assert!(host.call("set_model",&json!({"model":"ds"})).unwrap_err().contains("/usage accept"));
+                assert!(server.bodies().is_empty());
+                let accepted=host.call("accept_unknown_spend",&json!({})).unwrap();
+                assert_eq!((&accepted["spent_usd"],&accepted["ceiling_usd"]),(&json!(0.0007),&json!(2.0)));
+                assert!(host.call("accept_unknown_spend",&json!({})).is_err());
+            }
+            let next=prompt(&host,"next").pop().unwrap();
+            assert_eq!(next["data"]["is_error"],false,"{next}");
+            assert_eq!(next["data"]["routing"]["target_id"],"glm","the decision service is asked again for the new prompt");
+            assert!(next["data"]["session_cost_usd"].as_f64().unwrap()>0.0007);host.shutdown();
+        }
+    }
+
+    /// More than was reserved: the reviewed bound was wrong. The reported cost counts in full, and a
+    /// ceiling holds the session back. A session above its ceiling can still be opened.
+    #[test]
+    fn usage_above_the_reservation_counts_in_full_and_blocks_only_under_a_ceiling() {
+        for ceiling in [None,Some(2.0)] {
+            let env=Env::new();let mut workers=0;
+            let server=Server::new(move|method,body| {
+                if method=="GET" {return catalog();}
+                workers+=1;let (kind,text,delay)=worker(body,false);
+                (kind,if workers==1 {text.replace("\"prompt_tokens\":3","\"prompt_tokens\":20000000")} else {text},delay)
+            });
+            let host=make_host(&env,config(),&server,false,ceiling);
+            host.call("set_model",&json!({"model":"glm"})).unwrap();
+            let first=prompt(&host,"first").pop().unwrap();assert_eq!(first["data"]["is_error"],false,"{first}");
+            let worker=env.state()["worker"].clone();
+            assert_eq!((&worker["estimated_actual_usd_micros"],&worker["retained_reservation_usd_micros"]),(&json!(3_000_002),&json!(0)));
+            if ceiling.is_some() {
+                assert!(prompt(&host,"next").pop().unwrap()["data"]["message"].as_str().unwrap().contains("/usage accept"));
+                host.call("accept_unknown_spend",&json!({})).unwrap();
+            }
+            host.shutdown();drop(host);
+            let resumed=make_host(&env,config(),&server,true,ceiling);
+            let next=prompt(&resumed,"next").pop().unwrap();
+            assert_eq!(next["type"],if ceiling.is_some() {"turn_refused"} else {"turn_done"},"the ceiling itself stays: {next}");
+            assert_eq!(server.bodies().len(),if ceiling.is_some() {1} else {2});resumed.shutdown();
+        }
+    }
+
     #[test]
     fn workspace_read_errors_keep_known_usage_and_a_usable_next_turn() {
         for (path,expected) in [("not-created-yet.py","file_not_found"),(".","workspace_read_refused")] {
@@ -465,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn attempted_jev_and_worker_cancellation_retain_unknown_usage_and_block_resume_replay() {
+    fn attempted_jev_and_worker_cancellation_keep_their_reservation_without_replay() {
         for during_jev in [true,false] {
             let env=Env::new();
             let server=Server::new(move|method,body| {
@@ -474,7 +660,7 @@ mod tests {
                 let (kind,text,_) = if is_jev {choice(body,"ds")} else {worker(body,false)};
                 (kind,text,if is_jev==during_jev {Duration::from_millis(400)} else {Duration::ZERO})
             });
-            let cfg=config();let first=Arc::new(make_host(&env,cfg.clone(),&server,false,Some(2.0)));
+            let cfg=config();let first=Arc::new(make_host(&env,cfg.clone(),&server,false,Some(4.0)));
             let prior=server.bodies().len();
             let running=first.clone();let thread=std::thread::spawn(move||prompt(&running,"cancel active HTTP"));
             let deadline=Instant::now()+Duration::from_secs(3);
@@ -484,19 +670,23 @@ mod tests {
             first.call("interrupt",&json!({})).unwrap();
             let events=thread.join().unwrap();
             assert!(events.iter().any(|event|event["type"]=="turn_refused" || event["type"]=="turn_done" && event["data"]["is_error"]==true));
-            assert_eq!(first.billing_snapshot().unwrap()["budget"]["accounting_unknown"],true);
-            assert!(first.billing_snapshot().unwrap()["session_cost_usd"].is_null());
-            for event in &events {if event["type"]=="turn_done" {assert!(event["data"]["cost_usd"].is_null());assert!(event["data"]["session_cost_usd"].is_null());}}
-            assert!(env.state()["incomplete"]==true);
+            let billing=first.billing_snapshot().unwrap();let state=env.state();
+            assert_eq!(billing["budget"]["accounting_unknown"],false);
+            let spent=state["router"]["actual_usd_micros"].as_u64().unwrap()+state["worker"]["retained_reservation_usd_micros"].as_u64().unwrap();
+            assert_eq!(billing["session_cost_usd"],json!(spent as f64/1_000_000.0),"what was reserved counts as spent");
+            for event in &events {if event["type"]=="turn_done" {assert!(event["data"]["cost_usd"].is_null());}}
+            if during_jev {assert!(state["router"]["reserved_usd_micros"].as_u64().unwrap()>0);assert_eq!(state["router"]["actual_usd_micros"],state["router"]["reserved_usd_micros"]);}
+            else {assert!(state["worker"]["retained_reservation_usd_micros"].as_u64().unwrap()>0);}
             first.shutdown();drop(first);
-            let resumed=make_host(&env,cfg,&server,true,Some(2.0));
-            let count=server.bodies().len();assert_eq!(prompt(&resumed,"do not replay")[0]["type"],"turn_refused");
-            assert_eq!(server.bodies().len(),count);resumed.shutdown();
+            let count=server.bodies().len();let resumed=make_host(&env,cfg,&server,true,Some(4.0));
+            assert_eq!((server.bodies().len(),&env.state()["worker"],&env.state()["router"]),(count,&state["worker"],&state["router"]),"no replay and no fresh allowance");
+            assert_eq!(prompt(&resumed,"new request").last().unwrap()["data"]["is_error"],false);
+            assert_eq!(server.bodies().len(),count+2);resumed.shutdown();
         }
     }
 
     #[test]
-    fn zero_worker_usage_retains_allowance_and_blocks_tools_continuations_and_resume_replay() {
+    fn zero_worker_usage_retains_allowance_and_blocks_tools_and_continuations() {
         use std::sync::atomic::AtomicUsize;
         for tool in [false,true] {
             let env=Env::new();let mut workers=0;
@@ -533,18 +723,20 @@ mod tests {
             assert_eq!(events.last().unwrap()["data"]["is_error"],true);
             assert!(!events.iter().any(|event|matches!(event["type"].as_str(),Some("needs_input"|"tool_call"|"tool_result"))));
             assert_eq!(calls.load(Ordering::SeqCst),0);assert_eq!(server.bodies().len(),1);
-            let state=env.state();assert_eq!(state["worker"]["accounting_unknown"],true);
-            assert_eq!(state["incomplete"],true);assert_eq!(state["worker"]["estimated_actual_usd_micros"],0);
+            let state=env.state();assert_eq!(state["worker"]["accounting_unknown"],false);
+            assert_eq!(state["incomplete"],false);assert_eq!(state["worker"]["estimated_actual_usd_micros"],0);
+            assert_eq!(state["receipts"][0]["complete"],false);assert!(state["receipts"][0]["worker_usage"].is_null());
             assert_eq!(state["worker"]["retained_reservation_usd_micros"],235623,"unknown usage retains the exact six-request reservation");
-            assert!(host.billing_snapshot().unwrap()["session_cost_usd"].is_null());
+            assert_eq!(host.billing_snapshot().unwrap()["session_cost_usd"],0.235623);
             let projects=env.root.path().join("projects");
             let project=fs::read_dir(projects).unwrap().next().unwrap().unwrap().path();
             let messages:Value=serde_json::from_slice(&fs::read(project.join("routed.messages.json")).unwrap()).unwrap();
             assert_eq!(messages["messages"],json!([]));assert!(!project.join("routed.jsonl").exists());
             host.shutdown();drop(host);
             let resumed=make_host(&env,cfg,&server,true,Some(2.0));
-            assert_eq!(prompt(&resumed,"do not replay")[0]["type"],"turn_refused");
             assert_eq!(server.bodies().len(),1);assert_eq!(env.state()["worker"],state["worker"]);
+            assert_eq!(prompt(&resumed,"new request").last().unwrap()["data"]["is_error"],false);
+            assert_eq!(server.bodies().len(),2);assert_eq!(env.state()["worker"]["retained_reservation_usd_micros"],235623);
             resumed.shutdown();
         }
     }

@@ -64,6 +64,16 @@ fn valid_peer_origin_value(value: &Value) -> bool {
         && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
 }
 
+/// A message ID as DOXA wrote it until 2.0.0-beta.104: 32 hex digits, which LORE
+/// redacts as a key. Sessions of that version still send it. It names the message
+/// and is kept, unless it is a credential DOXA knows.
+pub fn keep_message_id(original: &Value, scrubbed: &mut Value) -> io::Result<()> {
+    if let Some(id) = original.as_str().filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+        if doxa_vendors::credentials::redact(id)? == id { *scrubbed = original.clone(); }
+    }
+    Ok(())
+}
+
 fn valid_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 255
@@ -267,6 +277,20 @@ impl TranscriptStore {
             Err(error) => return Err(error),
         };
         Ok(Some((self.transcript_path(), file.metadata()?.len())))
+    }
+
+    /// Whether both files of a vendor conversation can take one more turn of
+    /// `bytes`. They are written one after the other: a turn that fits only the
+    /// first would leave them apart, and the conversation could not be opened.
+    pub fn vendor_turn_fits(&self, messages: &[Value], bytes: u64) -> io::Result<bool> {
+        let fits = |path: PathBuf, limit: u64| match fs::symlink_metadata(path) {
+            Ok(meta) => Ok(meta.len().saturating_add(bytes) <= limit),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(bytes <= limit),
+            Err(error) => Err(error),
+        };
+        Ok(messages.len() + 2 <= MAX_VENDOR_MESSAGES
+            && fits(self.transcript_path(), MAX_VENDOR_TRANSCRIPT_BYTES)?
+            && fits(self.vendor_messages_path(), MAX_VENDOR_MESSAGES_BYTES)?)
     }
 
     /// Append one accepted vendor turn as two Python-shaped JSONL records.
@@ -655,6 +679,9 @@ impl TranscriptStore {
         let fields = record.as_object_mut().ok_or_else(bad_data)?;
         fields.insert("engine".into(), Value::String(engine.to_owned()));
         try_scrub_value(&mut record, &mut scrub)?;
+        if let Some(origin) = peer_origin {
+            keep_message_id(&origin["message_id"], &mut record["doxa_peer_origin"]["message_id"])?;
+        }
         if peer_origin.is_some_and(|origin| record.get("doxa_peer_origin") != Some(origin)) {
             return Err(bad_data());
         }
@@ -889,6 +916,19 @@ mod checkpoint_tests {
         assert!(store.try_append_with_peer_origin(record(), "claude", &origin,
             |text| Ok(if text == "sender-123" { "scrubbed-id".into() } else { text.into() })).is_err());
         assert_eq!(store.read_records().unwrap().len(), 1, "rejected metadata must append no partial row");
+        // LORE redacts 32 hex digits. As the ID of a message they stay, anywhere else they do not.
+        let (old_id, key) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        let lore = |text: &str| Ok(text.replace(old_id, "[REDACTED:hex]").replace(key, "[REDACTED:hex]"));
+        let with = |id: &str, title: &str| { let mut origin = origin.clone(); origin["message_id"] = json!(id); origin["sender_title"] = json!(title); origin };
+        let row = |origin: &Value| json!({"type":"user","sessionId":"session-1","doxa_peer_origin":origin,"message":{"role":"user","content":key}});
+        let old = tempfile::tempdir().unwrap();
+        let store_old = TranscriptStore::new(old.path(), "project", "session-1").unwrap();
+        let sent = with(old_id, "Worker");
+        store_old.try_append_with_peer_origin(row(&sent), "claude", &sent, lore).unwrap();
+        let rows = store_old.read_records().unwrap();
+        assert_eq!((&rows[0]["doxa_peer_origin"], &rows[0]["message"]["content"]), (&sent, &json!("[REDACTED:hex]")));
+        let title = with(old_id, key);
+        assert!(store_old.try_append_with_peer_origin(row(&title), "claude", &title, lore).is_err());
         let mut cross_session = record();
         cross_session["sessionId"] = json!("other-session");
         assert!(store.try_append_with_peer_origin(cross_session, "claude", &origin, |text| Ok(text.to_owned())).is_err());

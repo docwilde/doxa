@@ -158,3 +158,16 @@ fn managed_context_directory_swap_cannot_mutate_replacement_directory() {
     assert!(!original.join("session-1.context.json").exists());
     assert!(!moved.join("session-1.context.json").exists());
 }
+
+#[test]
+fn room_for_a_turn_is_checked_in_both_files_before_it_is_written() {
+    let root = tempfile::tempdir().unwrap();
+    let store = TranscriptStore::new(root.path(), "project", "room").unwrap();
+    assert!(store.vendor_turn_fits(&[], 1024).unwrap());
+    for path in [store.transcript_path(), store.vendor_messages_path()] {
+        fs::write(&path, vec![b'x'; MAX_VENDOR_MESSAGES_BYTES as usize - 1000]).unwrap();
+        assert!(store.vendor_turn_fits(&[], 1000).unwrap());
+        assert!(!store.vendor_turn_fits(&[], 1001).unwrap(), "{}", path.display());
+        fs::remove_file(&path).unwrap();
+    }
+}

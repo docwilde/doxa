@@ -259,9 +259,13 @@ impl PeerHost {
         let original_sender = clean["from_id"].clone();
         let original_recipients = clean["to"].clone();
         let original_message_id = clean["message_id"].clone();
+        let original_reply = clean["in_reply_to"].clone();
         let fleet=self.fleet.lock().map_err(|_|"Fleet guard unavailable")?.is_some();
         let bounded=|body:&str|if fleet{body.len()<=doxa_fleet::MAX_BODY}else{body.chars().count()<=delivery::MAX_BODY_CHARS};
         self.with_lore(|lore| { scrub_value(&mut clean, lore)?; Ok(()) })?;
+        for (key, original) in [("message_id", &original_message_id), ("in_reply_to", &original_reply)] {
+            doxa_transcript::keep_message_id(original, &mut clean[key]).map_err(|_| "peer message ID could not be checked")?;
+        }
         if event_type == "peer_message" {
             if let Some(title)=clean["from_title"].as_str(){clean["from_title"]=json!(peer_origin_label(title,128));}
             if clean["from_id"] != original_sender || clean["message_id"] != original_message_id

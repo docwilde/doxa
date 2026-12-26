@@ -10,7 +10,7 @@ Each new turn, model catalog and DeepSeek balance request resolves credentials a
 
 ## Bounds and tool ownership
 
-The SSE decoder caps a line at 1 MiB and a response at 64 MiB. Tool arguments cap at 1 MiB with at most 128 calls. Cancellation drops an in-flight request. `run_turn` limits a turn to 24 tool steps, 512 messages / 8 MiB of history, 1 MiB per tool result and a deadline of at most 3600 seconds; it sums provider-reported usage and commits history only on success. Failed turns may have executed a tool and must not be retried blindly.
+The SSE decoder caps a line at 1 MiB and a response at 64 MiB. Tool arguments cap at 1 MiB with at most 128 calls. Cancellation drops an in-flight request. `run_turn` limits a turn to 24 tool steps, 8 MiB of messages, 1 MiB per tool result and a deadline of at most 3600 seconds. A conversation holds at most 512 saved messages. A request is sent only if its answer still fits: one message and 2 MiB stay free; it sums provider-reported usage and commits history only on success. Failed turns may have executed a tool and must not be retried blindly.
 
 A concrete `ToolGate` owns approval and execution. The adapter validates offered names and refuses unoffered calls; gate errors are not sent to the provider. The daemon exposes explicitly enabled workspace reads and approved native LORE, peer and session tools. Callers remain responsible for canonical scrubbing of secrets other than known vendor keys.
 

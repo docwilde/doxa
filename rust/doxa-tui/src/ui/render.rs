@@ -90,6 +90,12 @@ mod model_fact_tests {
 
 impl App {
     pub fn draw(&self, frame: &mut Frame) {
+        self.request_painted.set(false);
+        self.paint(frame);
+        self.note_request_in_sight(std::time::Instant::now());
+    }
+
+    fn paint(&self, frame: &mut Frame) {
         self.rendered_belief_rows.borrow_mut().clear();
         let area = frame.area();
         self.transcript_selection.borrow_mut().begin_frame();
@@ -298,7 +304,7 @@ impl App {
                 .0,
             ),
             Line::from(" Daemon shutdown runs; tab and draft stay."),
-            Line::from(""),
+            Line::from(if self.stop_loses_work(id) { " The running turn and waiting prompts are lost." } else { "" }),
             Line::from(" Y stop · Esc/N cancel"),
         ];
         frame.render_widget(Clear, modal);
@@ -2002,13 +2008,16 @@ impl App {
         if !inline {
             frame.render_widget(Clear, modal);
         }
-        let widget = Paragraph::new(lines).block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme::ACCENT))
-                .style(Style::default().fg(theme::SECONDARY).bg(theme::RAISED)),
-        );
+        self.request_painted.set(true);
+        let mut block = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme::ACCENT))
+            .style(Style::default().fg(theme::SECONDARY).bg(theme::RAISED));
+        if self.draft_first(request) {
+            block = block.title_bottom(" Tab or click here to answer · unfinished draft ");
+        }
+        let widget = Paragraph::new(lines).block(block);
         if let Some(page) = &page {
             // Rows are wrapped already, and only the request below the choices
             // scrolls.
@@ -2202,7 +2211,7 @@ impl App {
         let active = self.active_group == index;
         let (draft, cursor) = if active {
             if let Some(request) = self.active_request_index().map(|index| &self.input_requests[index])
-                .filter(|request| request.freeform())
+                .filter(|request| request.freeform() && !self.draft_first(request))
             {
                 (request.free_text.as_str(), request.free_cursor)
             } else if self.history_modal {
@@ -2733,7 +2742,8 @@ impl App {
                             if active
                                 && self
                                     .active_request_index()
-                                    .is_some_and(|index| self.input_requests[index].freeform())
+                                    .is_some_and(|index| self.input_requests[index].freeform()
+                                        && !self.draft_first(&self.input_requests[index]))
                             {
                                 " Answer question ● "
                             } else if active && self.history_modal {

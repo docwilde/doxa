@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic protocol peer for live policy/approval boundaries."""
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -9,10 +10,17 @@ import tomllib
 scenario = '__SCENARIO__'
 release = Path('__RELEASE__')
 log = Path('__LOG__')
+# A test can keep Codex from starting, and end it by its process ID.
+if release.with_name('codex-broken').exists():
+    sys.exit(1)
+release.with_name('codex-pid').write_text(str(os.getpid()))
 turn_number = 0
 pending = None
 partial_tail = None
 terminal_scenario = scenario in ('terminal-retry', 'terminal-failure', 'unsettled-error', 'terminal-corrupt')
+# The session stays in its first permission mode: 'answers' completes every turn,
+# 'working' answers nothing, 'approval' asks and waits.
+policy = 'on-request' if terminal_scenario or scenario in ('working', 'approval', 'answers') else 'never'
 
 
 def send(value):
@@ -71,7 +79,7 @@ for line in sys.stdin:
     elif method in ('thread/start', 'thread/resume'):
         if method == 'thread/resume':
             assert request['params']['threadId'] == 'thread-auto'
-            assert request['params']['approvalPolicy'] == ('on-request' if terminal_scenario else 'never')
+            assert request['params']['approvalPolicy'] == policy
         send({'id': request['id'], 'result': {'thread': {'id': 'thread-auto'}, 'model': 'account-model'}})
     elif method == 'turn/start':
         turn_number += 1
@@ -91,10 +99,12 @@ for line in sys.stdin:
                   'id': 'turn-1', 'status': 'completed' if scenario == 'terminal-retry' else 'failed',
                   'error': None if scenario == 'terminal-retry' else {'message': 'exceeded retry limit, last status: 429 Too Many Requests'}}}})
             continue
-        if turn_number > 1 or (request['params']['approvalPolicy'] == 'never' and scenario != 'fullaccess'):
-            assert request['params']['approvalPolicy'] == ('on-request' if terminal_scenario else 'never')
+        if turn_number > 1 or scenario == 'answers' or (request['params']['approvalPolicy'] == 'never' and scenario != 'fullaccess'):
+            assert request['params']['approvalPolicy'] == policy
             assert request['params']['sandboxPolicy']['type'] == 'workspaceWrite'
             complete()
+            continue
+        if scenario == 'working':
             continue
         if scenario == 'partial':
             frame = json.dumps({'method': 'item/agentMessage/delta', 'params': {

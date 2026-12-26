@@ -64,7 +64,7 @@ pub fn prepare(
     restore: bool, resume: bool,
 ) -> io::Result<(Vec<Session>, Option<UiStateStore>)> {
     live.sort_by(|a,b| b.started_at.cmp(&a.started_at).then_with(|| a.id.cmp(&b.id)));
-    let saved = restore.then(|| store.as_ref().and_then(UiStateStore::saved_tabs).map(<[Tab]>::to_vec)).flatten();
+    let saved = restore.then(|| store.as_ref().and_then(UiStateStore::startup_tabs)).flatten();
     let Some(saved) = saved else {
         if !restore { if let Some(store) = &mut store { store.discard_loaded_layout(); } }
         live.truncate(1);
@@ -230,6 +230,22 @@ mod tests {
         assert_eq!((again.rail_visible,again.rail_width),(true,31));
         assert!(reloaded.save_if_complete(&again,&std::sync::Mutex::new(true)).unwrap());
         assert_eq!(crate::ui::panes::MAX_TABS,256); // Manual capacity unchanged.
+    }
+
+    #[test]
+    fn a_record_filled_by_closed_tabs_still_opens_a_fresh_session() {
+        let dir=tempfile::tempdir().unwrap();
+        let mut store=UiStateStore::new(dir.path(),"/project","machine").unwrap();
+        // Written by a version that kept every closed tab up to the bound.
+        for index in 0..MAX_STARTUP_TABS {store.remember_session(&live(&format!("closed-{index}"))).unwrap();}
+        let ids:Vec<_>=(0..MAX_STARTUP_TABS).map(|index|format!("closed-{index}")).collect();
+        store.update_tab_intent(&ids,&[]).unwrap();
+        assert_eq!(store.saved_tabs().unwrap().len(),MAX_STARTUP_TABS);
+        let saved=store.startup_tabs().unwrap();
+        assert_eq!((saved.len(),saved[0].session_id.as_str()),(crate::ui::panes::MAX_TABS,"closed-1"));
+        let mut result=plan(&saved,&[],false,|tab|Some(archive(&tab.session_id)),|_|panic!("no resume"));
+        ensure_usable(&mut result,&mut store,||Ok(live("fresh"))).unwrap();
+        assert_eq!(result.sessions.len(),1);
     }
 
     #[test]

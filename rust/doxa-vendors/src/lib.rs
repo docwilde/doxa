@@ -19,7 +19,12 @@ pub const TOOL_ARGUMENT_MAX: usize = 1024 * 1024;
 pub const MAX_TOOL_CALLS: usize = 128;
 pub const MAX_TOOL_STEPS: usize = 24;
 pub const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+/// Saved messages with the next prompt and its answer. Tool steps are counted
+/// by `MAX_TOOL_STEPS` instead, because they last only for one turn.
 pub const MAX_HISTORY_MESSAGES: usize = 512;
+/// Kept free for one answer and its reasoning. An answer that cannot be kept
+/// would be billed for nothing, so a request without this room is not sent.
+pub const ANSWER_ROOM_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TOOL_RESULT_BYTES: usize = 1024 * 1024;
 pub const MAX_TURN_DURATION: Duration = Duration::from_secs(3600);
 
@@ -1027,11 +1032,8 @@ fn validate_tool_definitions(definitions: &[Value]) -> Result<(), Error> {
     Ok(())
 }
 
-fn check_history(messages: &[Value]) -> Result<(), Error> {
-    if messages.len() > MAX_HISTORY_MESSAGES {
-        return Err(Error::HistoryTooLarge);
-    }
-    let mut bytes = 0usize;
+fn check_history(messages: &[Value], room: usize) -> Result<(), Error> {
+    let mut bytes = room;
     for message in messages {
         bytes = bytes
             .checked_add(
@@ -1045,6 +1047,14 @@ fn check_history(messages: &[Value]) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Whether the answer to the last of these messages can still be kept.
+pub fn check_answer_room(messages: &[Value]) -> Result<(), Error> {
+    if messages.len() >= MAX_HISTORY_MESSAGES {
+        return Err(Error::HistoryTooLarge);
+    }
+    check_history(messages, ANSWER_ROOM_BYTES)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1097,7 +1107,7 @@ async fn run_turn_at(
         *message = scrub_json(std::mem::take(message), &key);
         for key in &known { *message = scrub_json(std::mem::take(message), key); }
     }
-    check_history(&messages)?;
+    check_answer_room(&messages)?;
     // Byte caps measure each image by its documented token bound, never by
     // base64 size; text bytes are already a conservative token bound.
     let (image_wire_bytes, image_tokens) = match images {
@@ -1225,7 +1235,6 @@ async fn run_turn_at(
                 assistant["reasoning_content"] = json!(completion.reasoning);
             }
             messages.push(assistant);
-            check_history(&messages)?;
             if images.is_some() {
                 // Turn-local pixels: later turns, other targets and saved
                 // history see only the scrubbed text with attachment labels.
@@ -1270,7 +1279,7 @@ async fn run_turn_at(
             assistant["reasoning_content"] = json!(completion.reasoning);
         }
         messages.push(assistant);
-        check_history(&messages)?;
+        check_history(&messages, 0)?;
         for call in &completion.tool_calls {
             if *cancel.borrow() {
                 return Err(Error::Cancelled);
@@ -1293,8 +1302,9 @@ async fn run_turn_at(
                 return Err(Error::ToolResultTooLarge);
             }
             messages.push(json!({"role":"tool","tool_call_id":call.id,"content":content}));
-            check_history(&messages)?;
+            check_history(&messages, 0)?;
         }
+        check_history(&messages, ANSWER_ROOM_BYTES)?;
     }
 }
 

@@ -267,3 +267,58 @@ fn saved_only_keys_pass_launch_and_doctor_without_exposing_values_and_unsafe_sto
         assert!(!String::from_utf8_lossy(&refused.stderr).contains(secret));
     }
 }
+
+#[test]
+fn a_default_effort_never_stops_an_engine_that_does_not_know_it() {
+    for (engine, key) in [("deepseek", "DEEPSEEK_API_KEY"), ("glm", "ZAI_API_KEY")] {
+        for (level, passed) in [("medium", false), ("xhigh", false), ("low", true)] {
+            for from_environment in [false, true] {
+                let (dir, daemon, capture) = fixture();
+                let home = dir.path().join("home");
+                if !from_environment { fs::write(home.join("config.toml"), format!("effort = '{level}'\n")).unwrap(); }
+                let mut command = Command::new(env!("CARGO_BIN_EXE_doxa-rs"));
+                command.args(["new", "--engine", engine])
+                    .env("DOXA_DAEMON_BIN", &daemon).env("DOXA_CAPTURE_ARGS", &capture)
+                    .env("DOXA_RUNTIME_DIR", dir.path().join("runtime")).env("DOXA_HOME", &home)
+                    .env_remove("DOXA_EFFORT").env(key, "synthetic-key").current_dir(dir.path());
+                if from_environment { command.env("DOXA_EFFORT", level); }
+                let output = command.output().unwrap();
+                assert!(capture.exists(), "{engine} {level}: {}", String::from_utf8_lossy(&output.stderr));
+                assert_eq!(argv(&capture).windows(2).any(|w| w == ["--effort", level]), passed, "{engine} {level}");
+            }
+        }
+    }
+}
+
+/// Codex and Antigravity know their levels only once the daemon has asked the
+/// account. A refused default is dropped there, a refused --effort is not.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_default_effort_the_account_refuses_starts_without_it() {
+    for (engine, binary, refusal) in [
+        ("codex", "--codex-bin", "Effort is not supported by the selected model"),
+        ("antigravity", "--antigravity-bin", "Requested model or effort is unavailable in this Antigravity account's ACP catalog"),
+    ] {
+        for explicit in [false, true] {
+            let (dir, daemon, capture) = fixture();
+            let home = dir.path().join("home");
+            let provider = dir.path().join("provider");
+            fs::write(&provider, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::write(&daemon, format!("#!/bin/sh\nprintf '%s ' \"$@\" >> \"$DOXA_CAPTURE_ARGS\"\nprintf '\\n' >> \"$DOXA_CAPTURE_ARGS\"\ncase \"$*\" in *--effort*) printf '%s\\n' \"doxa-daemon: {refusal}\" >&2;; esac\nexit 1\n")).unwrap();
+            for file in [&daemon, &provider] { fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap(); }
+            fs::write(home.join("config.toml"), "effort = 'max'\n").unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_doxa-rs"));
+            command.args(["new", "--engine", engine, binary]).arg(&provider)
+                .env("DOXA_DAEMON_BIN", &daemon).env("DOXA_CAPTURE_ARGS", &capture)
+                .env("DOXA_RUNTIME_DIR", dir.path().join("runtime")).env("DOXA_HOME", &home)
+                .env_remove("DOXA_EFFORT").current_dir(dir.path());
+            if explicit { command.args(["--effort", "max"]); }
+            let output = command.output().unwrap();
+            let starts = argv(&capture);
+            assert!(starts[0].contains("--effort max"));
+            assert_eq!(starts.len(), if explicit { 1 } else { 2 }, "{engine}: {starts:?}");
+            if explicit { assert!(String::from_utf8_lossy(&output.stderr).contains(refusal)); }
+            else { assert!(!starts[1].contains("--effort")); }
+        }
+    }
+}

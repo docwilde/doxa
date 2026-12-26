@@ -604,6 +604,9 @@ impl Drop for Registry {
 }
 fn run() -> io::Result<()> {
     let mut options = options()?;
+    // Later readers fall back to defaults. A file that exists but cannot be
+    // read would switch memory back on, so it stops the start here.
+    doxa_state::load_config_checked(&doxa_isolation::home()?.join("config.toml"))?;
     // Acquire before constructing a host: vendor and Claude resume open the
     // saved conversation state during host startup, before registry publish.
     let _claim = SessionClaim::acquire(&options.runtime, &options.session_id)?;
@@ -1048,8 +1051,8 @@ fn main() {
         [mode] if mode=="__mcp"=>Some(mcp::serve()),
         [mode,runtime] if mode=="__peernet-ensure"=>Some(doxa_engines::review_worker::own_executable().and_then(|executable|doxa_peers::peernet::ensure(&executable,Path::new(runtime)))),
         [mode,runtime] if mode=="__peernet-serve"=>Some(remote_bridge::serve(Path::new(runtime))),
-        [mode,manifest,digest] if mode=="__codex-precompact"=>{
-            println!("{}",doxa_engines::compact_hook::hook_main(Path::new(manifest),digest));return;
+        [mode,manifest,digest] if matches!(mode.as_str(),"__codex-precompact"|"__codex-precompact-memory-off")=>{
+            println!("{}",doxa_engines::compact_hook::hook_main(Path::new(manifest),digest,mode=="__codex-precompact-memory-off"));return;
         },
         [mode,engine,metadata,timeout] if mode=="__review-supervisor"=>Some((||{
             if doxa_lore::review_disabled().map_err(|_| invalid("LORE review settings unavailable"))? {

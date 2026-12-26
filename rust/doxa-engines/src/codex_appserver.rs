@@ -28,6 +28,9 @@ mod reviewed_compact;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REASONING_BYTES: usize = 256 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long Codex may take to confirm an interrupt. Only its `turn/completed`
+/// proves that the thread is whole and can go on.
+pub const STOP_GRACE: Duration = Duration::from_secs(5);
 /// `account/read` reported no ChatGPT or API-key account for this provider.
 pub const ACCOUNT_UNAVAILABLE: &str = "current Codex account authentication unavailable";
 const OBSERVED_PAGES: usize = 10;
@@ -141,6 +144,20 @@ impl From<io::Error> for AppServerError {
     fn from(value: io::Error) -> Self { Self::Io(value) }
 }
 
+/// Why DOXA asked Codex to end a turn, and until when it waits for that end.
+struct Stop { reason: AppServerError, until: tokio::time::Instant }
+impl Stop {
+    fn message(&self) -> String {
+        match &self.reason {
+            AppServerError::TimedOut => "Codex turn stopped because it reached its time limit".into(),
+            AppServerError::Server(message) => message.clone(),
+            AppServerError::AutomaticCompactionBlocked =>
+                "The LORE review before compaction did not complete, so Codex kept its full context and ended this turn. Try again, or start a new session".into(),
+            _ => "Codex turn interrupted".into(),
+        }
+    }
+}
+
 /// Bounded control lane independent of the driver mutex held by a running turn.
 pub struct LiveAutoRequest {
     pub expires: std::time::Instant,
@@ -152,6 +169,12 @@ async fn next_live_auto(control: &mut Option<&mut tokio::sync::mpsc::Receiver<Li
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
     }
+}
+
+/// Ready once a stop was asked for and Codex had time to answer what is still open.
+async fn stop_overdue(cancel: &CancellationToken) {
+    cancel.cancelled().await;
+    tokio::time::sleep(STOP_GRACE).await;
 }
 
 async fn wait_cancelled(cancel: &AtomicBool) {
@@ -186,6 +209,8 @@ pub struct AppServerDriver {
     thread_id: Option<String>,
     rollout_path: Option<PathBuf>,
     turn_id: Option<String>,
+    /// The last turn or compaction was handed to Codex.
+    submitted: bool,
     reasoning_bytes: usize,
     reasoning_chars: usize,
     reasoning_buffer: String,
@@ -371,7 +396,7 @@ impl AppServerDriver {
         let tool_scrub = scrub.clone();
         let mut driver = Self {
             options, effort: None, interactive: false, live_auto_supported: false, peer_tools: false, agent_tools: Vec::new(), dynamic_tool_names: Vec::new(), compact_gate, review_items: Vec::new(), scrub: Box::new(move |text| scrub(text)), child, process_group, owner_control: owner_control.take(), supervised: false, stdin, stdout, frame_buffer: Vec::new(), next_id: 0,
-            thread_id: None, rollout_path: None, turn_id: None, reasoning_bytes: 0, reasoning_chars: 0,
+            thread_id: None, rollout_path: None, turn_id: None, submitted: false, reasoning_bytes: 0, reasoning_chars: 0,
             reasoning_buffer: String::new(), reasoning_truncated: false,
             assistant_buffers: Vec::new(), assistant_bytes: 0, assistant_message_emitted: false, usage: None, effective_model: None,
             configured_context_window: None, configured_compact_limit: None, configured_post_compact_percent: None,
@@ -679,6 +704,21 @@ impl AppServerDriver {
 
     pub fn model(&self) -> Option<&str> { self.effective_model.as_deref() }
 
+    fn reviews(&self) -> bool { self.compact_gate.as_ref().is_some_and(|gate| gate.reviews()) }
+
+    /// Whether the last turn or compaction may have reached Codex. A request
+    /// that could not be written completely has no line end and never counts.
+    pub fn submitted(&self) -> bool { self.submitted }
+
+    /// Whether the provider process still runs. This looks without reaping it,
+    /// because its process group is killed by that ID later.
+    pub fn is_running(&self) -> bool {
+        let Some(pid) = self.child.id() else { return false; };
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let asked = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+        asked == 0 && unsafe { info.si_pid() } == 0
+    }
+
     pub async fn shutdown(&mut self) {
         self.kill_group();
         if !self.supervised { let _ = self.child.start_kill(); }
@@ -727,6 +767,7 @@ impl AppServerDriver {
         mut request: impl FnMut(&Value) -> Result<Option<(EngineEvent, tokio::sync::oneshot::Receiver<Value>)>, String>,
         mut control: Option<&mut tokio::sync::mpsc::Receiver<LiveAutoRequest>>,
     ) -> Result<(), AppServerError> {
+        self.submitted = false;
         if prompt.split_whitespace().next() == Some("/compact") {
             return Err(AppServerError::Protocol("Use the reviewed compaction operation; slash compaction cannot pass through a provider turn"));
         }
@@ -741,7 +782,7 @@ impl AppServerDriver {
         self.usage = None;
         self.review_items.clear();
         self.tool_normalizer.begin_turn();
-        let deadline = tokio::time::Instant::now() + self.options.turn_timeout;
+        let mut deadline = tokio::time::Instant::now() + self.options.turn_timeout;
         let thread_id = self.thread_id().to_owned();
         let permission = self.options.permission;
         let sandbox = permission.sandbox(self.options.sandbox);
@@ -753,34 +794,52 @@ impl AppServerDriver {
             "approvalPolicy":if self.interactive { permission.approval_policy() } else { "never" },
             "sandboxPolicy":sandbox_policy,
             "input":input}), Some(cancel), deadline).await?;
-        let response = self.wait_response(request_id, Some(cancel), deadline, true).await?;
+        self.submitted = true;
+        // An interrupt needs the turn's ID, so wait for it even when stopping.
+        let response = tokio::select! {
+            biased;
+            response = self.wait_response(request_id, None, deadline, true) => response?,
+            _ = stop_overdue(cancel) => return Err(AppServerError::Cancelled),
+        };
         let turn_id = response.pointer("/turn/id").and_then(Value::as_str)
             .filter(|id| valid_thread_id(id))
             .ok_or(AppServerError::Protocol("turn response lacks a valid ID"))?.to_owned();
         self.turn_id = Some(turn_id.clone());
         let mut automatic_compaction_reviewed = false;
         let mut notified_error = None;
+        let mut stop: Option<Stop> = None;
         loop {
+            if stop.is_none() && cancel.is_cancelled() {
+                stop = Some(self.interrupt(&turn_id, AppServerError::Cancelled).await);
+            }
             let frame = if let Some((frame, bytes)) = self.pending_notifications.pop_front() {
                 self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
                 frame
             } else {
+                let until = stop.as_ref().map_or(deadline, |stop| stop.until);
                 tokio::select! {
                     biased;
                     Some(change) = next_live_auto(&mut control) => {
-                        self.apply_live_auto(change, cancel, deadline).await?;
+                        if stop.is_some() { let _ = change.reply.send(Err("This Codex turn is ending; change the permission mode afterwards")); }
+                        else { self.apply_live_auto(change, deadline).await?; }
                         continue;
                     }
-                    value = self.read_frame() => value?,
-                    _ = cancel.cancelled() => {
-                        let _ = self.send_request_bounded("turn/interrupt", json!({"threadId":thread_id,"turnId":turn_id}), None, tokio::time::Instant::now() + Duration::from_millis(200)).await;
-                        return Err(AppServerError::Cancelled);
-                    }
-                    _ = tokio::time::sleep_until(deadline) => return Err(AppServerError::TimedOut),
+                    value = self.read_frame() => match value {
+                        Ok(frame) => frame,
+                        // Asked to stop, Codex may also just end.
+                        Err(error) => return Err(stop.map_or(error, |stop| stop.reason)),
+                    },
+                    _ = cancel.cancelled(), if stop.is_none() => continue,
+                    _ = tokio::time::sleep_until(until) => match stop.take() {
+                        Some(stop) => return Err(stop.reason),
+                        None => { stop = Some(self.interrupt(&turn_id, AppServerError::TimedOut).await); continue; }
+                    },
                 }
             };
             if let Some(method) = frame.get("method").and_then(Value::as_str) {
                 if frame.get("id").is_some() {
+                    // The interrupt withdraws what Codex still asks for.
+                    if stop.is_some() { continue; }
                     let params = &frame["params"];
                     if params["threadId"].as_str() != Some(thread_id.as_str())
                         || params["turnId"].as_str() != Some(turn_id.as_str()) {
@@ -802,7 +861,7 @@ impl AppServerDriver {
                         frame["doxa_item"] = item.clone();
                     }
                     if self.options.permission == CodexPermission::Auto && provider_approval(&frame["method"]) {
-                        self.decline_auto_approval(&frame, cancel, deadline).await?;
+                        self.decline_auto_approval(&frame, deadline).await?;
                         continue;
                     }
                     // Provider JSON cannot supply this authority. Overwrite
@@ -818,13 +877,15 @@ impl AppServerDriver {
                             emit(EngineEvent::new("tool_call", json!({"id":frame["params"]["callId"],"name":frame["params"]["tool"],"input":input})));
                         }
                         if event.kind != "tool_execution_started" { emit(event); }
+                        // The turn's clock stands still while the user decides.
+                        let asked = tokio::time::Instant::now();
                         let mut deny_after_switch = false;
                         let answer = loop { tokio::select! {
                             biased;
                             _ = cancel.cancelled() => break Err(AppServerError::Cancelled),
-                            _ = tokio::time::sleep_until(deadline) => break Err(AppServerError::TimedOut),
+                            _ = tokio::time::sleep_until(deadline), if !human_input => break Err(AppServerError::TimedOut),
                             Some(change) = next_live_auto(&mut control) => {
-                                if self.apply_live_auto(change, cancel, deadline).await? && provider_approval(&frame["method"]) {
+                                if self.apply_live_auto(change, deadline + asked.elapsed()).await? && provider_approval(&frame["method"]) {
                                     deny_after_switch = true;
                                     break Ok(json!(null));
                                 }
@@ -832,12 +893,16 @@ impl AppServerDriver {
                             value = &mut receiver => break value.map_err(|_| AppServerError::Server("Codex input request was closed".into())),
                         }};
                         drop(receiver);
+                        if human_input { deadline += asked.elapsed(); }
                         if human_input { emit(EngineEvent::new("needs_input_resolved", json!({"id":request_id}))); }
                         if deny_after_switch {
-                            self.decline_auto_approval(&frame, cancel, deadline).await?;
+                            self.decline_auto_approval(&frame, deadline).await?;
                             continue;
                         }
-                        let answer = answer?;
+                        let answer = match answer {
+                            Ok(answer) => answer,
+                            Err(reason) => { stop = Some(self.interrupt(&turn_id, reason).await); continue; }
+                        };
                         if is_peer {
                             let outcome = answer["success"]
                                 .as_bool()
@@ -854,7 +919,8 @@ impl AppServerDriver {
                                 }
                             }
                         }
-                        self.send_bounded(json!({"id":frame["id"],"result":answer}), Some(cancel), deadline).await?;
+                        // An Esc at this moment takes effect right behind the answer.
+                        self.send_bounded(json!({"id":frame["id"],"result":answer}), None, deadline).await?;
                     } else {
                         self.deny_server_request(&frame, Some(cancel), deadline).await?;
                     }
@@ -870,16 +936,19 @@ impl AppServerDriver {
                 match method {
                     "hook/started" if params["run"]["eventName"] == "preCompact" => {
                         automatic_compaction_reviewed = false;
-                        emit(EngineEvent::new("lore_review_started", json!({"before":"compaction"})));
+                        if self.reviews() { emit(EngineEvent::new("lore_review_started", json!({"before":"compaction"}))); }
                     }
                     "hook/completed" => {
                         if let Some(gate) = self.compact_gate.as_mut() {
                             match gate.observe_completion(&params["run"]) {
                                 crate::codex_compact::ReviewOutcome::Reviewed => {
                                     automatic_compaction_reviewed = true;
-                                    emit(EngineEvent::new("lore_review_completed", json!({"before":"compaction"})));
+                                    if gate.reviews() { emit(EngineEvent::new("lore_review_completed", json!({"before":"compaction"}))); }
                                 },
-                                crate::codex_compact::ReviewOutcome::Blocked => return Err(AppServerError::AutomaticCompactionBlocked),
+                                // Codex ends the turn itself and keeps the old context.
+                                crate::codex_compact::ReviewOutcome::Blocked if stop.is_none() =>
+                                    stop = Some(self.interrupt(&turn_id, AppServerError::AutomaticCompactionBlocked).await),
+                                crate::codex_compact::ReviewOutcome::Blocked => {},
                                 crate::codex_compact::ReviewOutcome::Failed => { self.kill_group(); return Err(AppServerError::CompactionReviewFailed); }
                                 crate::codex_compact::ReviewOutcome::Unrelated => {},
                             }
@@ -977,7 +1046,8 @@ impl AppServerDriver {
                             .ok_or(AppServerError::Protocol("invalid terminal turn status"))?;
                         let failed = status != "completed";
                         let error = if failed {
-                            params["turn"]["error"]["message"].as_str().map(|s| (self.scrub)(s))
+                            stop.as_ref().map(Stop::message)
+                                .or_else(|| params["turn"]["error"]["message"].as_str().map(|s| (self.scrub)(s)))
                                 .or(notified_error.take()).or_else(|| Some(format!("Codex turn {status}")))
                         } else { None };
                         if !self.reasoning_buffer.is_empty() {
@@ -998,7 +1068,8 @@ impl AppServerDriver {
                             "is_error":failed,"error":error,"status":status,"usage_scope":"session",
                             "model":self.effective_model,
                             "model_consistent":self.effective_model.is_some() && self.effective_model == self.options.model,
-                            "usage_complete":total.is_some_and(|u| u["inputTokens"].as_u64().is_some() && u["outputTokens"].as_u64().is_some()),
+                            // Nobody reports what an answer cost that was cut off.
+                            "usage_complete":status != "interrupted" && total.is_some_and(|u| u["inputTokens"].as_u64().is_some() && u["outputTokens"].as_u64().is_some()),
                             "usage_source":"codex_app_server_token_usage_updated",
                             "input_tokens":total.and_then(|u| u["inputTokens"].as_u64()),
                             "output_tokens":total.and_then(|u| u["outputTokens"].as_u64()),
@@ -1025,8 +1096,15 @@ impl AppServerDriver {
         }
     }
 
-    async fn apply_live_auto(&mut self, change: LiveAutoRequest, cancel: &CancellationToken,
-        turn_deadline: tokio::time::Instant) -> Result<bool, AppServerError> {
+    /// Ask Codex to end the turn. The caller keeps reading until it confirms.
+    async fn interrupt(&mut self, turn_id: &str, reason: AppServerError) -> Stop {
+        let until = tokio::time::Instant::now() + STOP_GRACE;
+        let thread_id = self.thread_id().to_owned();
+        let _ = self.send_request_bounded("turn/interrupt", json!({"threadId":thread_id,"turnId":turn_id}), None, until).await;
+        Stop { reason, until }
+    }
+
+    async fn apply_live_auto(&mut self, change: LiveAutoRequest, turn_deadline: tokio::time::Instant) -> Result<bool, AppServerError> {
         let refusal = if change.expires <= std::time::Instant::now() {
             Some("Codex auto request expired before application")
         } else if !self.live_auto_supported {
@@ -1039,8 +1117,8 @@ impl AppServerDriver {
         let deadline = turn_deadline.min(tokio::time::Instant::now() + Duration::from_secs(8));
         let id = self.send_request_bounded("turn/settings/update", json!({
             "threadId":self.thread_id(),"turnId":self.turn_id,"doxaAuto":true
-        }), Some(cancel), deadline).await?;
-        match self.wait_response(id, Some(cancel), deadline, true).await {
+        }), None, deadline).await?;
+        match self.wait_response(id, None, deadline, true).await {
             Ok(result) if result["status"] == "applied" => {
                 self.options.permission = CodexPermission::Auto;
                 let _ = change.reply.send(Ok(self.thread_id().to_owned()));
@@ -1150,14 +1228,13 @@ impl AppServerDriver {
     }
 
     /// Auto refusals are tool results: the model can retry within its sandbox.
-    async fn decline_auto_approval(&mut self, frame: &Value, cancel: &CancellationToken,
-        deadline: tokio::time::Instant) -> Result<(), AppServerError> {
+    async fn decline_auto_approval(&mut self, frame: &Value, deadline: tokio::time::Instant) -> Result<(), AppServerError> {
         let result = match frame["method"].as_str() {
             Some("item/commandExecution/requestApproval" | "item/fileChange/requestApproval") => json!({"decision":"decline"}),
             Some("item/permissions/requestApproval") => json!({"permissions":{},"scope":"turn"}),
             _ => return Err(AppServerError::Protocol("invalid automatic approval refusal")),
         };
-        self.send_bounded(json!({"id":frame["id"],"result":result}), Some(cancel), deadline).await
+        self.send_bounded(json!({"id":frame["id"],"result":result}), None, deadline).await
     }
 
     /// Noninteractive sessions explicitly deny provider approval requests.
