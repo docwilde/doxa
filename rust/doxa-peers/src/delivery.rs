@@ -380,7 +380,7 @@ pub fn send(path: &Path, frame: &PeerFrame) -> io::Result<()> {
 pub fn send_with_receipt(path:&Path,frame:&PeerFrame)->io::Result<Option<WakeReceipt>> {
     send_with_receipt_id(path,frame,&new_message_id())
 }
-fn send_with_receipt_id(path:&Path,frame:&PeerFrame,request_id:&str)->io::Result<Option<WakeReceipt>> {
+pub fn send_with_receipt_id(path:&Path,frame:&PeerFrame,request_id:&str)->io::Result<Option<WakeReceipt>> {
     if !valid_reply_reference(request_id){return Err(invalid("invalid outgoing peer receipt identity"));}
     let (mut stream,deadline)=transmit(path,frame,Some(request_id))?;
     let receipt=(||->io::Result<WakeReceipt>{
@@ -552,7 +552,8 @@ impl RateLimiter {
 
 pub struct DeliveryResult { pub delivered: Vec<String>, pub failed: Vec<String>, pub message_id: Option<String>, pub record: Option<Message>, pub ledger_error: Option<String>, pub wake_receipts:std::collections::BTreeMap<String,Option<WakeReceipt>> }
 pub fn valid_reply_reference(id: &str) -> bool { Uuid::parse_str(id).is_ok() }
-pub fn new_message_id() -> String { Uuid::new_v4().simple().to_string() }
+/// Written with hyphens: LORE takes 32 hex digits in a row for a key and redacts them.
+pub fn new_message_id() -> String { Uuid::new_v4().to_string() }
 pub fn valid_message_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')

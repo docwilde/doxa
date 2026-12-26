@@ -93,6 +93,15 @@ impl CodexTransport {
     }
 }
 
+fn start_error(error: AppServerError, other: &str) -> String {
+    match error {
+        AppServerError::Protocol(reason) => reason.into(),
+        AppServerError::Server(reason) => reason,
+        AppServerError::Cancelled => "Codex turn interrupted".into(),
+        _ => other.into(),
+    }
+}
+
 enum IndexCommand {
     Index,
     Stop,
@@ -501,10 +510,12 @@ impl CodexHost {
     }
 
     fn cancel(&self) {
-        self.input.clear();
+        // First the turn: an approval that is merely closed would look like a
+        // failure of its own.
         if let Some(token) = self.active.lock().unwrap().as_ref() {
             token.cancel();
         }
+        self.input.clear();
     }
 
     fn index_transcript(&self) {
@@ -529,27 +540,8 @@ impl CodexHost {
         let runtime = self.runtime.lock().unwrap();
         let mut driver = self.driver.lock().unwrap();
         let CodexTransport::AppServer { options, active, resume_thread } = &mut *driver else { return Ok(None); };
-        let spawn = |options: AppServerOptions| {
-            let lore = self.lore.clone(); let failure = self.scrub_failed.clone();
-            let scrub = move |text: &str| lore.lock().unwrap().scrub(text).unwrap_or_else(|_| {
-                failure.store(true, Ordering::Release); SCRUB_FAILURE.into()
-            });
-            let mut tools = self.agent_tools.as_ref().map(|tools| tools.definitions()).unwrap_or_default();
-            if self.session_tools.lock().unwrap().is_some() { tools.extend(doxa_engines::session_tools::definitions()); }
-            runtime.block_on(async {
-                tokio::select! { biased;
-                    _ = token.cancelled() => Err(AppServerError::Cancelled),
-                    result = async {
-                        AppServerDriver::spawn_protected_with_agent_tools(options, scrub,
-                            self.peer_tools.lock().unwrap().is_some(), self.compact_gate()?, tools).await
-                    } => result,
-                }
-            }).map_err(|error| match error {
-                AppServerError::Protocol(reason) => reason.into(),
-                AppServerError::Server(reason) => reason,
-                _ => "Codex continuation preflight could not verify its provider".into(),
-            })
-        };
+        let spawn = |options: AppServerOptions| self.spawn_provider(&runtime, options, token)
+            .map_err(|error| start_error(error, "Codex continuation preflight could not verify its provider"));
         let mut app = match active.take() { Some(app) => app, None => spawn(options.clone())? };
         let prepared = (|| {
             let recorded = self.rollout_path.lock().unwrap().clone().or_else(|| app.rollout_path().map(PathBuf::from));
@@ -596,6 +588,59 @@ impl CodexHost {
         Ok(prompt)
     }
 
+    fn spawn_provider(&self, runtime: &tokio::runtime::Runtime, options: AppServerOptions,
+        token: &CancellationToken) -> Result<AppServerDriver, AppServerError> {
+        let lore = self.lore.clone(); let failure = self.scrub_failed.clone();
+        let scrub = move |text: &str| lore.lock().unwrap().scrub(text).unwrap_or_else(|_| {
+            failure.store(true, Ordering::Release); SCRUB_FAILURE.into()
+        });
+        let mut tools = self.agent_tools.as_ref().map(|tools| tools.definitions()).unwrap_or_default();
+        if self.session_tools.lock().unwrap().is_some() { tools.extend(doxa_engines::session_tools::definitions()); }
+        runtime.block_on(async {
+            tokio::select! { biased;
+                _ = token.cancelled() => Err(AppServerError::Cancelled),
+                result = async {
+                    AppServerDriver::spawn_protected_with_agent_tools(options, scrub,
+                        self.peer_tools.lock().unwrap().is_some(), self.compact_gate()?, tools).await
+                } => result,
+            }
+        })
+    }
+
+    /// Have Codex running on this session's thread before anything of the turn
+    /// is saved. One that ended while nobody used it is replaced: its thread is
+    /// complete. After an error nothing has reached Codex, and the next prompt
+    /// tries again.
+    fn ensure_provider(&self, token: &CancellationToken, emit: &mut dyn FnMut(Value)) -> Result<(), String> {
+        let runtime = self.runtime.lock().unwrap();
+        let mut driver = self.driver.lock().unwrap();
+        let CodexTransport::AppServer { options, active, resume_thread } = &mut *driver else { return Ok(()); };
+        if active.as_ref().is_some_and(|app| app.is_running()) { return Ok(()); }
+        if let Some(mut lost) = active.take() { runtime.block_on(lost.shutdown()); }
+        let mut app = self.spawn_provider(&runtime, options.clone(), token)
+            .map_err(|error| start_error(error, "Codex app-server or compaction review gate could not start"))?;
+        if self.routed && runtime.block_on(app.verify_authenticated()).is_err() {
+            runtime.block_on(app.shutdown());
+            return Err("Current Codex account authentication unavailable".into());
+        }
+        if let Some(model) = app.model() {
+            self.selection.lock().unwrap().0 = Some(model.to_owned());
+            emit(json!({"type":"model_changed","data":{"model":model}}));
+        }
+        *resume_thread = Some(app.thread_id().to_owned());
+        options.resume_thread = resume_thread.clone();
+        self.remember_rollout(&app);
+        *active = Some(app);
+        Ok(())
+    }
+
+    /// The end of a turn that never reached Codex. Its cost is known: none.
+    fn not_sent(&self, reason: &str) -> Value {
+        json!({"type":"turn_done","data":{"is_error":true,"error":reason,"model":self.initial_model(),
+            "model_consistent":true,"usage_complete":true,"usage_source":"codex_not_sent",
+            "turn_input_tokens":0,"turn_output_tokens":0,"cost_usd":0.0}})
+    }
+
     /// An existing provider thread already contains its first memory snapshot.
     /// A fresh thread receives this bounded snapshot with its first prompt.
     fn first_turn_prompt(&self, text: &str) -> String {
@@ -612,7 +657,8 @@ impl CodexHost {
         self.closing.store(true, Ordering::Release);
         self.cancel();
         if !self.routed { if let Some(tools) = &self.agent_tools { tools.close(); } }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Codex gets its time to confirm, so that the session can be opened again.
+        let deadline = Instant::now() + doxa_engines::codex_appserver::STOP_GRACE + Duration::from_secs(3);
         while self.active.lock().unwrap().is_some() {
             if Instant::now() >= deadline {
                 return false;
@@ -692,7 +738,7 @@ impl CodexHost {
         if text.split_whitespace().next() == Some("/compact") && !compaction {
             emit(json!({"type":"turn_done","data":{"is_error":true,"error":"Use /compact without arguments"}})); return;
         }
-        if compaction && doxa_lore::review_disabled().unwrap_or(true) {
+        if compaction && self.lore_enabled && doxa_lore::review_disabled().unwrap_or(true) {
             emit(json!({"type":"turn_done","data":{"is_error":true,"error":"LORE review is disabled or unavailable; compaction blocked"}})); return;
         }
         if compaction && (self.transport != "app-server" || self.driver.lock().unwrap().thread_id().is_none()) {
@@ -725,7 +771,7 @@ impl CodexHost {
                 Err(reason) => {
                     *self.active.lock().unwrap() = None;
                     self.permission_control.lock().unwrap().take();
-                    emit(json!({"type":"turn_done","data":{"is_error":true,"error":reason}}));
+                    emit(self.not_sent(&reason));
                     return;
                 }
             }
@@ -741,6 +787,15 @@ impl CodexHost {
             }
         };
         emit(json!({"type":"turn_started","data":{"prompt":display_prompt}}));
+        let new_thread = self.driver.lock().unwrap().thread_id().is_none();
+        if let Err(reason) = self.ensure_provider(&token, emit) {
+            *self.active.lock().unwrap() = None;
+            self.permission_control.lock().unwrap().take();
+            let mut failed = self.not_sent(&reason);
+            if compaction { failed["data"]["operation"] = json!("compact"); }
+            emit(failed);
+            return;
+        }
         let user_record = if compaction {
             json!({"type":"doxa_command","command":"compact","cwd":self.cwd,"sessionId":self.session_id,"timestamp":crate::iso_now()})
         } else {
@@ -766,21 +821,19 @@ impl CodexHost {
         if let Some(id) = self.driver.lock().unwrap().thread_id().map(str::to_owned) {
             if self.persist_thread(&id, true).is_err() {
                 *self.active.lock().unwrap() = None;
-                emit(json!({"type":"turn_done","data":{"is_error":true,"error":"Codex thread state could not be persisted; prompt withheld"}}));
+                emit(json!({"type":"turn_done","data":{"is_error":true,"error":"Codex persistence failed: the thread state could not be saved; prompt withheld"}}));
                 return;
             }
         }
         let mut assistant_text = String::new();
-        let (rollout_before, new_thread) = {
-            let driver = self.driver.lock().unwrap();
-            let id = driver.thread_id();
-            (id.and_then(|id| self.rollout_path.lock().unwrap().as_ref()
-                .and_then(|path| codex_context::size(path, id))), id.is_none())
-        };
+        let rollout_before = self.driver.lock().unwrap().thread_id()
+            .and_then(|id| self.rollout_path.lock().unwrap().as_ref()
+                .and_then(|path| codex_context::size(path, id)));
         let thread_write_failed = Cell::new(false);
         let compact_blocked = Cell::new(false);
         let compact_cancelled_before_submission = Cell::new(false);
         let terminal_observed = Cell::new(false);
+        let submitted = Cell::new(true);
         let terminal_failure = Cell::new(None);
         let mut terminal_event = None;
         let mut handle_event = |event: doxa_engines::EngineEvent| {
@@ -821,7 +874,7 @@ impl CodexHost {
                 let mut driver = self.driver.lock().unwrap();
                 let provider_prompt = if let Some(prompt) = resumed_prompt {
                     prompt
-                } else if driver.thread_id().is_none() {
+                } else if new_thread {
                     self.first_turn_prompt(text)
                 } else {
                     text.to_owned()
@@ -842,128 +895,75 @@ impl CodexHost {
                         DriverError::Spawn(_) => "Codex process could not start".to_owned(),
                     }),
                     CodexTransport::AppServer { options, active, resume_thread } => {
-                        let mut startup_error = None;
-                        if active.is_none() {
-                            let lore = self.lore.clone();
-                            let failed = self.scrub_failed.clone();
-                            let scrub = move |text: &str| match lore.lock().unwrap().scrub(text) {
-                                Ok(clean) => clean,
-                                Err(_) => { failed.store(true, Ordering::Release); SCRUB_FAILURE.to_owned() }
-                            };
-                            let peer_tools_enabled = self.peer_tools.lock().unwrap().is_some();
-                            match runtime.block_on(async {
-                                tokio::select! {
-                                    biased;
-                                    _ = token.cancelled() => Err(AppServerError::Cancelled),
-                                    result = async {
-                                        let gate = self.compact_gate()?;
-                                        AppServerDriver::spawn_protected_with_agent_tools(options.clone(), scrub, peer_tools_enabled, gate,
-                                            {let mut rows=self.agent_tools.as_ref().map(|tools|tools.definitions()).unwrap_or_default();if self.session_tools.lock().unwrap().is_some(){rows.extend(doxa_engines::session_tools::definitions());}rows}).await
-                                    } => result,
-                                }
-                            }) {
-                                Ok(mut app) => {
-                                    if self.routed && runtime.block_on(app.verify_authenticated()).is_err() {
-                                        runtime.block_on(app.shutdown());
-                                        startup_error = Some("Current Codex account authentication unavailable".to_owned());
+                        let selected = self.selection.lock().unwrap().clone();
+                        active.as_mut().expect("spawn succeeded").set_selection(selected.0, selected.1);
+                        options.permission = *self.permission.lock().unwrap();
+                        active.as_mut().expect("spawn succeeded").set_permission(options.permission);
+                        let outcome = if compaction {
+                            runtime.block_on(active.as_mut().expect("spawn succeeded").compact(&token, &mut handle_event))
+                        } else { runtime.block_on(active.as_mut().expect("spawn succeeded").run_turn_controlled_images(
+                            &provider_prompt, images, &token, &mut handle_event,
+                            |frame| {
+                                let scrub = |text: &str| {
+                                self.lore.lock().unwrap().scrub(text).unwrap_or_else(|_| {
+                                    self.scrub_failed.store(true, Ordering::Release);
+                                    SCRUB_FAILURE.to_owned()
+                                })
+                                };
+                                let pending = if frame["method"] == "item/tool/call" {
+                                    let name = frame["params"]["tool"].as_str().unwrap_or("");
+                                    if name==doxa_engines::session_tools::SPAWN {
+                                        let handler=self.session_tools.lock().unwrap().clone().ok_or("Session tools unavailable")?;
+                                        self.input.begin_operator(frame,scrub,handler,&doxa_engines::session_tools::definitions())
+                                    } else if let Some(tools) = self.agent_tools.as_ref().filter(|tools| tools.contains(name)) {
+                                        self.input.begin_operator(frame, scrub, tools.handler(), &tools.callback_definitions())
                                     } else {
-                                    if let Some(model) = app.model() {
-                                        self.selection.lock().unwrap().0 = Some(model.to_owned());
-                                        handle_event(doxa_engines::EngineEvent::new("model_changed", json!({"model":model})));
+                                        let handler = self.peer_tools.lock().unwrap().clone().ok_or("Codex tool unavailable")?;
+                                        // begin_peer scrubs before dispatch. A failed
+                                        // scrub must withhold even preset-authorized calls.
+                                        let failed = self.scrub_failed.clone();
+                                        let handler: doxa_engines::peer_tools::Handler = Arc::new(move |rpc,args| {
+                                            if failed.load(Ordering::Acquire) { Err("LORE scrub unavailable".into()) }
+                                            else { handler(rpc,args) }
+                                        });
+                                        self.input.begin_peer_with_approval(frame, scrub, handler,
+                                            frame["doxa_permission_mode"] != "full-access")
                                     }
-                                    *resume_thread = Some(app.thread_id().to_owned());
-                                    options.resume_thread = resume_thread.clone();
-                                    self.remember_rollout(&app);
-                                    if self.persist_thread(app.thread_id(), true).is_err() {
-                                        thread_write_failed.set(true);
-                                        token.cancel();
-                                    }
-                                    *active = Some(app);
-                                    }
-                                }
-                                Err(error) => {
-                                    let cancelled_startup = matches!(error, AppServerError::Cancelled);
-                                    startup_error = Some(match error {
-                                        AppServerError::Protocol(message) => message.to_owned(),
-                                        AppServerError::Server(message) => message,
-                                        _ => "Codex app-server or compaction review gate could not start".into(),
-                                    });
-                                    if compaction && cancelled_startup {
-                                        compact_blocked.set(true);
-                                        compact_cancelled_before_submission.set(true);
-                                    } else { thread_write_failed.set(true); }
-                                }
-                            }
+                                } else { self.input.begin(frame, scrub) };
+                                pending.and_then(|pending| {
+                                if self.scrub_failed.load(Ordering::Acquire) {
+                                    self.input.clear(); Err("LORE scrub failed; Codex input withheld".into())
+                                } else { Ok(Some(pending)) }
+                                })
+                            },
+                            Some(&mut control_rx),
+                        )) }.map_err(|error| match error {
+                            AppServerError::CompactionCancelled => {
+                                compact_blocked.set(true);
+                                compact_cancelled_before_submission.set(true);
+                                "Codex compaction cancelled before submission; existing context retained".to_owned()
+                            },
+                            AppServerError::CompactionBlocked => { compact_blocked.set(true); "LORE review blocked compaction; existing context retained".to_owned() },
+                            AppServerError::CompactionReviewFailed => { terminal_failure.set(Some(CodexContinuationFailure::CompactionReviewFailed)); CodexContinuationFailure::CompactionReviewFailed.message().into() },
+                            AppServerError::CompactionUnreviewed => { terminal_failure.set(Some(CodexContinuationFailure::CompactionUnreviewed)); CodexContinuationFailure::CompactionUnreviewed.message().into() },
+                            AppServerError::AutomaticCompactionBlocked => { terminal_failure.set(Some(CodexContinuationFailure::AutomaticCompactionBlocked)); CodexContinuationFailure::AutomaticCompactionBlocked.message().into() },
+                            AppServerError::AssistantOutputLimit => { terminal_failure.set(Some(CodexContinuationFailure::AssistantLimit)); CodexContinuationFailure::AssistantLimit.message().into() },
+                            AppServerError::Server(message) => message,
+                            AppServerError::Cancelled => { terminal_failure.set(Some(CodexContinuationFailure::TurnCancelled)); "Codex turn cancelled".to_owned() },
+                            AppServerError::TimedOut => { terminal_failure.set(Some(CodexContinuationFailure::TurnTimedOut)); "Codex app-server turn timed out".to_owned() },
+                            _ => { terminal_failure.set(Some(CodexContinuationFailure::ProviderProtocol)); "Codex app-server protocol or process failed".to_owned() },
+                        });
+                        if let Some(app) = active.as_ref() { self.remember_rollout(app); submitted.set(app.submitted()); }
+                        if outcome.is_err() && !submitted.get() && new_thread {
+                            // Codex saves a thread with its first turn. This one never existed.
+                            *resume_thread = None; options.resume_thread = None;
                         }
-                        if thread_write_failed.get() || startup_error.is_some() {
-                            Err(startup_error.unwrap_or_else(|| "Codex app-server thread persistence failed".to_owned()))
-                        } else {
-                            let selected = self.selection.lock().unwrap().clone();
-                            active.as_mut().expect("spawn succeeded").set_selection(selected.0, selected.1);
-                            options.permission = *self.permission.lock().unwrap();
-                            active.as_mut().expect("spawn succeeded").set_permission(options.permission);
-                            let outcome = if compaction {
-                                runtime.block_on(active.as_mut().expect("spawn succeeded").compact(&token, &mut handle_event))
-                            } else { runtime.block_on(active.as_mut().expect("spawn succeeded").run_turn_controlled_images(
-                                &provider_prompt, images, &token, &mut handle_event,
-                                |frame| {
-                                    let scrub = |text: &str| {
-                                    self.lore.lock().unwrap().scrub(text).unwrap_or_else(|_| {
-                                        self.scrub_failed.store(true, Ordering::Release);
-                                        SCRUB_FAILURE.to_owned()
-                                    })
-                                    };
-                                    let pending = if frame["method"] == "item/tool/call" {
-                                        let name = frame["params"]["tool"].as_str().unwrap_or("");
-                                        if name==doxa_engines::session_tools::SPAWN {
-                                            let handler=self.session_tools.lock().unwrap().clone().ok_or("Session tools unavailable")?;
-                                            self.input.begin_operator(frame,scrub,handler,&doxa_engines::session_tools::definitions())
-                                        } else if let Some(tools) = self.agent_tools.as_ref().filter(|tools| tools.contains(name)) {
-                                            self.input.begin_operator(frame, scrub, tools.handler(), &tools.callback_definitions())
-                                        } else {
-                                            let handler = self.peer_tools.lock().unwrap().clone().ok_or("Codex tool unavailable")?;
-                                            // begin_peer scrubs before dispatch. A failed
-                                            // scrub must withhold even preset-authorized calls.
-                                            let failed = self.scrub_failed.clone();
-                                            let handler: doxa_engines::peer_tools::Handler = Arc::new(move |rpc,args| {
-                                                if failed.load(Ordering::Acquire) { Err("LORE scrub unavailable".into()) }
-                                                else { handler(rpc,args) }
-                                            });
-                                            self.input.begin_peer_with_approval(frame, scrub, handler,
-                                                frame["doxa_permission_mode"] != "full-access")
-                                        }
-                                    } else { self.input.begin(frame, scrub) };
-                                    pending.and_then(|pending| {
-                                    if self.scrub_failed.load(Ordering::Acquire) {
-                                        self.input.clear(); Err("LORE scrub failed; Codex input withheld".into())
-                                    } else { Ok(Some(pending)) }
-                                    })
-                                },
-                                Some(&mut control_rx),
-                            )) }.map_err(|error| match error {
-                                AppServerError::CompactionCancelled => {
-                                    compact_blocked.set(true);
-                                    compact_cancelled_before_submission.set(true);
-                                    "Codex compaction cancelled before submission; existing context retained".to_owned()
-                                },
-                                AppServerError::CompactionBlocked => { compact_blocked.set(true); "LORE review blocked compaction; existing context retained".to_owned() },
-                                AppServerError::CompactionReviewFailed => { terminal_failure.set(Some(CodexContinuationFailure::CompactionReviewFailed)); CodexContinuationFailure::CompactionReviewFailed.message().into() },
-                                AppServerError::CompactionUnreviewed => { terminal_failure.set(Some(CodexContinuationFailure::CompactionUnreviewed)); CodexContinuationFailure::CompactionUnreviewed.message().into() },
-                                AppServerError::AutomaticCompactionBlocked => { terminal_failure.set(Some(CodexContinuationFailure::AutomaticCompactionBlocked)); CodexContinuationFailure::AutomaticCompactionBlocked.message().into() },
-                                AppServerError::AssistantOutputLimit => { terminal_failure.set(Some(CodexContinuationFailure::AssistantLimit)); CodexContinuationFailure::AssistantLimit.message().into() },
-                                AppServerError::Server(message) => message,
-                                AppServerError::Cancelled => { terminal_failure.set(Some(CodexContinuationFailure::TurnCancelled)); "Codex turn cancelled".to_owned() },
-                                AppServerError::TimedOut => { terminal_failure.set(Some(CodexContinuationFailure::TurnTimedOut)); "Codex app-server turn timed out".to_owned() },
-                                _ => { terminal_failure.set(Some(CodexContinuationFailure::ProviderProtocol)); "Codex app-server protocol or process failed".to_owned() },
-                            });
-                            if let Some(app) = active.as_ref() { self.remember_rollout(app); }
-                            if outcome.is_err() && !terminal_observed.get()
-                                && (!compact_blocked.get() || compact_cancelled_before_submission.get()) {
-                                if let Some(app) = active.as_mut() { runtime.block_on(app.shutdown()); }
-                                *active = None;
-                            }
-                            outcome
+                        if outcome.is_err() && !terminal_observed.get()
+                            && (!compact_blocked.get() || compact_cancelled_before_submission.get()) {
+                            if let Some(app) = active.as_mut() { runtime.block_on(app.shutdown()); }
+                            *active = None;
                         }
+                        outcome
                     }
                 }
         };
@@ -1001,6 +1001,11 @@ impl CodexHost {
                     return;
                 }
             }
+        }
+        // What never reached Codex has no end to wait for.
+        if let (Err(reason), false, None) = (&result, submitted.get(), &terminal_event) {
+            terminal_observed.set(true);
+            terminal_event = Some(self.not_sent(reason));
         }
         // A verified terminal boundary settles failed provider turns too.
         // Persist their partial public output and error before clearing the

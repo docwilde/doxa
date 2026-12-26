@@ -904,7 +904,9 @@ impl App {
                         return true;
                     }
                 }
-                if vendor || form.engine == launch::Engine::Antigravity {
+                // Only the vendor form offers a choice. A saved default is
+                // left to the launch, which may drop it.
+                if vendor {
                     options.effort = form.effort;
                 }
                 if matches!(form.engine,launch::Engine::Claude | launch::Engine::Router) {

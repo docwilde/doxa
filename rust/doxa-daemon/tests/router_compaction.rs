@@ -167,8 +167,9 @@ fn automatic_compaction_disabled_denied_or_unknown_usage_withholds_the_ordinary_
         assert_eq!(daemon.prompt("original")["data"]["is_error"],false);let originals=env.originals();
         assert_eq!(daemon.prompt("withheld ordinary turn")["type"],"turn_refused");assert_eq!(env.originals(),originals);
         assert_eq!(server.posts().len(),if mode=="unknown"{2}else{1});
-        assert_eq!(env.state()["worker"]["accounting_unknown"],mode=="unknown");
-        if mode=="unknown" {assert!(env.state()["pending_compaction"].is_object());assert_eq!(daemon.prompt("do not retry")["type"],"turn_refused");assert_eq!(server.posts().len(),2);}
+        assert_eq!(env.state()["worker"]["accounting_unknown"],false);assert!(env.state()["pending_compaction"].is_null());
+        // The summary may have been billed: its reservation counts, and nothing repeats it by itself.
+        assert_eq!(env.state()["worker"]["retained_reservation_usd_micros"].as_u64().unwrap()>0,mode=="unknown");
         daemon.stop();
     }
 }
@@ -381,7 +382,7 @@ fn disabled_review_refused_review_and_exhausted_budget_do_not_post_and_leave_com
 }
 
 #[test]
-fn unknown_or_conflicting_summary_usage_retains_pending_identity_and_blocks_resume_without_replay() {
+fn unknown_or_conflicting_summary_usage_counts_its_reservation_and_keeps_the_old_context() {
     for bad in ["missing","wrong-model","model-conflict","zero-input","zero-output"] {
         let env=Env::new();let root=env.path().to_owned();let mut summaries=0;
         let server=Server::new(move|body| {
@@ -395,8 +396,12 @@ fn unknown_or_conflicting_summary_usage_retains_pending_identity_and_blocks_resu
             (format!("{prefix}data: {event}\n\ndata: [DONE]\n\n"),Duration::ZERO)
         });
         let mut daemon=env.daemon(&server,false,None,"approve",false);assert_eq!(daemon.prompt("original")["data"]["is_error"],false);assert_eq!(daemon.prompt("/compact")["data"]["is_error"],false);
-        let context=fs::read(env.context()).unwrap();let originals=env.originals();let selection=env.state()["selection"].clone();let result=daemon.prompt("/compact");assert_eq!(result["data"]["is_error"],true,"{bad}: {result}");assert_eq!(result["data"]["accounting_unknown"],true);assert!(!result.to_string().contains("unexpected-server-prose"));assert!(result["data"]["cost_usd"].is_null());assert_eq!(fs::read(env.context()).unwrap(),context);assert_eq!(env.originals(),originals);assert_eq!(env.state()["selection"],selection);assert!(env.state()["pending_compaction"].is_object());let count=server.posts().len();assert_eq!(daemon.prompt("no fresh allowance")["type"],"turn_refused");assert_eq!(server.posts().len(),count);
-        daemon.stop();let mut resumed=env.daemon(&server,true,None,"approve",false);assert_eq!(resumed.prompt("no replay")["type"],"turn_refused");assert_eq!(server.posts().len(),count);resumed.stop();
+        let context=fs::read(env.context()).unwrap();let originals=env.originals();let selection=env.state()["selection"].clone();let result=daemon.prompt("/compact");assert_eq!(result["data"]["is_error"],true,"{bad}: {result}");assert_eq!(result["data"]["accounting_unknown"],false);assert!(!result.to_string().contains("unexpected-server-prose"));assert!(result["data"]["cost_usd"].is_null());assert_eq!(fs::read(env.context()).unwrap(),context);assert_eq!(env.originals(),originals);assert_eq!(env.state()["selection"],selection);assert!(env.state()["pending_compaction"].is_null());
+        // The provider may have billed it: the reservation stays counted and nothing is sent again.
+        let count=server.posts().len();let worker=env.state()["worker"].clone();assert!(worker["retained_reservation_usd_micros"].as_u64().unwrap()>0);assert_eq!(env.state()["receipts"][2]["complete"],false);
+        daemon.stop();let mut resumed=env.daemon(&server,true,None,"approve",false);assert_eq!(server.posts().len(),count);assert_eq!(env.state()["worker"],worker);
+        assert_eq!(resumed.prompt("new request")["data"]["is_error"],false);assert!(server.posts().last().unwrap().to_string().contains("OLD SUMMARY"));
+        assert_eq!(env.state()["worker"]["retained_reservation_usd_micros"],worker["retained_reservation_usd_micros"]);resumed.stop();
     }
 }
 
@@ -428,16 +433,19 @@ fn changed_reviewed_source_blocks_future_posts_and_preserves_old_context_and_cha
 }
 
 #[test]
-fn review_cancellation_is_known_no_call_but_sent_cancellation_and_crash_keep_pending_allowance_closed() {
+fn review_cancellation_is_known_no_call_but_a_sent_summary_stays_counted_and_a_crash_waits_for_the_user() {
     for phase in ["review","sent","crash"] {
         let env=Env::new();let server=Server::new(move|body|(response(body,"public summary"),if summary(body)&&phase!="review"{Duration::from_millis(500)}else{Duration::ZERO}));
         let mut daemon=env.daemon(&server,false,None,if phase=="review"{"wait"}else{"approve"},false);assert_eq!(daemon.prompt("original")["data"]["is_error"],false);let originals=env.originals();
         daemon.start("/compact");if phase=="review" {wait(||env.path().join("review.json").exists());}else{wait(||server.posts().iter().any(summary));assert!(env.state()["pending_compaction"].is_object());}
         if phase=="crash" {daemon.child.kill().unwrap();daemon.child.wait().unwrap();drop(daemon);}
-        else {daemon.interrupt();let result=daemon.finish();assert_eq!(result["data"]["is_error"],true);assert_eq!(result["data"]["summary_attempted"],phase=="sent");assert_eq!(result["data"]["accounting_unknown"],phase=="sent");daemon.stop();}
+        else {daemon.interrupt();let result=daemon.finish();assert_eq!(result["data"]["is_error"],true);assert_eq!(result["data"]["summary_attempted"],phase=="sent");assert_eq!(result["data"]["accounting_unknown"],false);daemon.stop();}
         assert_eq!(env.originals(),originals);let count=server.posts().len();let mut resumed=env.daemon(&server,true,None,"approve",false);
-        if phase=="review" {assert!(env.state()["pending_compaction"].is_null());assert_eq!(resumed.prompt("usable next turn")["data"]["is_error"],false);assert_eq!(server.posts().len(),count+1);}
-        else {assert!(env.state()["pending_compaction"].is_object());assert_eq!(resumed.prompt("no replay or reset")["type"],"turn_refused");assert_eq!(server.posts().len(),count);}
+        let held=env.state()["worker"]["retained_reservation_usd_micros"].as_u64().unwrap();assert_eq!(held>0,phase!="review");
+        if phase=="crash" {assert!(env.state()["pending_compaction"].is_object());assert_eq!(resumed.prompt("no replay or reset")["type"],"turn_refused");assert_eq!(server.posts().len(),count);
+            assert_eq!(resumed.call("accept_unknown_spend",json!({}))["ok"],true);}
+        assert!(env.state()["pending_compaction"].is_null());assert_eq!(resumed.prompt("usable next turn")["data"]["is_error"],false);assert_eq!(server.posts().len(),count+1);
+        assert_eq!(env.state()["worker"]["retained_reservation_usd_micros"],held);
         resumed.stop();
     }
 }

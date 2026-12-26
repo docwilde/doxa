@@ -109,3 +109,41 @@ fn actual_http_review_propagates_one_message_bound_receipt_without_secret_data()
     assert!(!journal.contains("fixture-secret-never-log"));
     assert!(!journal.contains("127.0.0.1"));
 }
+
+#[test]
+fn a_failed_message_review_follows_the_mode_and_its_reservation_stays_spent() {
+    for (mode, kind, paused) in [(Mode::Shadow,Kind::Question,false),(Mode::Enforce,Kind::Status,false),(Mode::Enforce,Kind::Question,true)] {
+        let (_dir, mut context, model) = fixture();
+        context.review.message_mode = mode;
+        let envelope = Envelope::issue(&context,"a","b",kind,"Which file?".into(),None).unwrap();
+        // Nothing listens on this port, so the call never leaves the machine.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let body = request(&model,SEMANTIC_INSTRUCTIONS,&json!({"message":envelope})).unwrap();
+        let error = evaluate_request_at_bound(&context,&model,&body,&format!("http://127.0.0.1:{port}/"),"fixture-key-1234",None,true).unwrap_err().to_string();
+        let sent = crate::cache_semantic(&context,&envelope,Err(error.clone()));
+        assert_eq!(sent.is_err(),paused);
+        let state = transaction(&context,|state|Ok(state.clone())).unwrap();
+        assert_eq!((state.paused,state.accounting_unknown,state.calls),(paused,false,1),"{mode:?} {kind:?}");
+        assert!(state.reserved_usd>0.0);
+        crate::resume_review(&context,&context.charter_sha256).unwrap();
+        // The recipient takes the cached outcome; the call is not repeated.
+        let cached = crate::cached_semantic(&context,&envelope).unwrap();
+        assert!(cached.as_ref().is_some_and(Result::is_err));
+        assert_eq!(crate::admit(&context,&envelope,"b",101,cached).unwrap().delivered,!paused);
+        assert_eq!(transaction(&context,|state|Ok(state.calls)).unwrap(),1);
+    }
+}
+
+#[test]
+fn an_exhausted_review_budget_pauses_enforced_runs_only() {
+    for mode in [Mode::Shadow, Mode::Enforce] {
+        let (_dir, mut context, model) = fixture();
+        context.review.message_mode = mode; context.review.max_calls = 1;
+        let body = request(&model,SEMANTIC_INSTRUCTIONS,&json!({"message":message(&context,"status")})).unwrap();
+        reserve_for_message(&context,&model,&body,None,None,true).unwrap();
+        assert!(reserve_for_message(&context,&model,&body,None,None,true).is_err());
+        let state = transaction(&context,|state|Ok(state.clone())).unwrap();
+        assert_eq!((state.paused,state.calls),(mode==Mode::Enforce,1));
+        assert_eq!(crate::resume_review(&context,&context.charter_sha256).is_ok(),mode==Mode::Shadow);
+    }
+}

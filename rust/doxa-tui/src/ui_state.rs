@@ -191,6 +191,13 @@ impl UiStateStore {
             tabs: Vec::new(), raw: Default::default(),
         });
         let existing = record.tabs.iter().any(|tab| tab.session_id == session.id);
+        if !existing {
+            // Room for the new tab. /resume still finds the forgotten sessions.
+            let excess = (record.tabs.len() + 1).saturating_sub(MAX_TABS);
+            let oldest = closed_entries(&record).into_iter().take(excess).collect();
+            forget(&mut record, &oldest);
+            if self.startup_overflow_id.as_ref().is_some_and(|id| oldest.contains(id)) { self.startup_overflow_id = None; }
+        }
         let mut pending = recovery_tabs(Some(&record));
         let mut closed = closed_tabs(Some(&record));
         if existing && (!reopen || pending.contains(&session.id) && !closed.contains(&session.id)) {
@@ -298,6 +305,13 @@ impl UiStateStore {
     }
 
     pub fn saved_tabs(&self) -> Option<&[Tab]> { self.record.as_ref().map(|record| record.tabs.as_slice()) }
+    /// The tabs to restore. A full record leaves a slot for a fresh session.
+    pub(crate) fn startup_tabs(&self) -> Option<Vec<Tab>> {
+        let record = self.record.as_ref()?;
+        let excess = record.tabs.len().saturating_sub(MAX_TABS);
+        let oldest: Vec<_> = closed_entries(record).into_iter().take(excess).collect();
+        Some(record.tabs.iter().filter(|tab| !oldest.contains(&tab.session_id)).cloned().collect())
+    }
     pub(crate) fn has_open_live_session(&self, sessions: &[crate::discovery::Session]) -> bool {
         let closed = closed_tabs(self.record.as_ref());
         let Some(groups) = self.record.as_ref().and_then(|record|record.raw.get("layout"))
@@ -477,40 +491,7 @@ impl UiStateStore {
         self.preserve_layout_authority(latest.as_ref());
         let Some(mut record) = latest else { return Ok(()); };
         if !record.tabs.iter().any(|tab| killed.contains(&tab.session_id)) { return Ok(()); }
-        record.tabs.retain(|tab| !killed.contains(&tab.session_id));
-        if record.active_session_id.as_ref().is_some_and(|id| killed.contains(id)) {
-            record.active_session_id = record.tabs.first().map(|tab| tab.session_id.clone());
-        }
-        fn prune(value: &mut Value, killed: &HashSet<String>) {
-            match value {
-                Value::Array(rows) => {
-                    rows.retain(|row| !row.get("session_id").and_then(Value::as_str).is_some_and(|id| killed.contains(id))
-                        && !row.as_str().is_some_and(|id| killed.contains(id)));
-                    for row in rows { prune(row, killed); }
-                }
-                Value::Object(object) => {
-                    for (key, value) in object.iter_mut() {
-                        if matches!(key.as_str(), "tabs" | "trees" | "children" | "groups" | "sessions") { prune(value, killed); }
-                    }
-                    if let Some(tabs) = object.get("tabs").and_then(Value::as_array) {
-                        let active = object.get("active").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        object.insert("active".into(), json!(active.min(tabs.len().saturating_sub(1))));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(layout) = record.raw.get_mut("layout") { prune(layout, killed); }
-        if let Some(collections) = record.raw.get_mut("collections") { prune(collections, killed); }
-        if let Some(titles) = record.raw.get_mut("rust_ui").and_then(|ui|ui.get_mut("default_titles"))
-            .and_then(Value::as_object_mut) { titles.retain(|id,_|!killed.contains(id)); }
-        let pending: Vec<_> = recovery_tabs(Some(&record)).into_iter().filter(|id| !killed.contains(id)).collect();
-        let closed = closed_tabs(Some(&record));
-        if let Some(native) = record.raw.get_mut("rust_ui").and_then(Value::as_object_mut) {
-            native.insert("recovery_open_tabs".into(), json!(pending));
-            native.insert("recovery_closed_tabs".into(), json!(closed));
-        }
-        record.raw.insert("tabs".into(), tab_rows(&record.tabs));
+        forget(&mut record, killed);
         save_tabset(&self.path, &record)?;
         self.record = self.latest_record()?;
         Ok(())
@@ -599,8 +580,11 @@ impl UiStateStore {
         }
         // Deliberate Ctrl+W detaches remain flat restore records, as in the
         // Python window store. They have no invented current pane geometry.
-        for id in &app.detached_this_run {
-            if app.killed_this_run.contains(id) || app.clear_stop_after_save.contains(id) || !seen.insert(id.as_str()) { continue; }
+        let detached: Vec<&String> = app.detached_this_run.iter().filter(|id| !app.killed_this_run.contains(*id)
+            && !app.clear_stop_after_save.contains(*id) && seen.insert(id.as_str())).collect();
+        // Room for the open tabs: leave out those closed longest ago.
+        let excess = (tabs.len() + detached.len()).saturating_sub(MAX_TABS);
+        for id in detached.into_iter().skip(excess) {
             if !valid_session_id(id) { return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid detached session id")); }
             let old = self.record.as_ref().and_then(|record|record.tabs.iter().find(|tab|tab.session_id==*id));
             tabs.push(Tab {session_id:id.clone(),
@@ -712,12 +696,68 @@ impl UiStateStore {
     }
 }
 
+/// Tabs that are recorded, but open in no pane, oldest first.
+fn closed_entries(record: &TabSet) -> Vec<String> {
+    let (open, closed) = (recovery_tabs(Some(record)), closed_tabs(Some(record)));
+    let grouped = record.raw.get("layout").and_then(|layout| layout.get("groups"))
+        .filter(|groups| supported_group_tree(groups)).map(tree_ids);
+    record.tabs.iter().map(|tab| &tab.session_id).filter(|id| closed.contains(id)
+        || !open.contains(id) && grouped.as_ref().is_some_and(|ids| !ids.contains(id.as_str()))).cloned().collect()
+}
+
+/// Drop tabs from the record and from everything in it that names them.
+fn forget(record: &mut TabSet, ids: &HashSet<String>) {
+    if ids.is_empty() { return; }
+    fn prune(value: &mut Value, ids: &HashSet<String>) {
+        match value {
+            Value::Array(rows) => {
+                rows.retain(|row| !row.get("session_id").and_then(Value::as_str).is_some_and(|id| ids.contains(id))
+                    && !row.as_str().is_some_and(|id| ids.contains(id)));
+                for row in rows { prune(row, ids); }
+            }
+            Value::Object(object) => {
+                for (key, value) in object.iter_mut() {
+                    if matches!(key.as_str(), "tabs" | "trees" | "children" | "groups" | "sessions") { prune(value, ids); }
+                }
+                if let Some(tabs) = object.get("tabs").and_then(Value::as_array) {
+                    let active = object.get("active").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    object.insert("active".into(), json!(active.min(tabs.len().saturating_sub(1))));
+                }
+            }
+            _ => {}
+        }
+    }
+    record.tabs.retain(|tab| !ids.contains(&tab.session_id));
+    if record.active_session_id.as_ref().is_some_and(|id| ids.contains(id)) {
+        record.active_session_id = record.tabs.first().map(|tab| tab.session_id.clone());
+    }
+    if let Some(layout) = record.raw.get_mut("layout") { prune(layout, ids); }
+    if let Some(collections) = record.raw.get_mut("collections") { prune(collections, ids); }
+    if let Some(titles) = record.raw.get_mut("rust_ui").and_then(|ui|ui.get_mut("default_titles"))
+        .and_then(Value::as_object_mut) { titles.retain(|id,_|!ids.contains(id)); }
+    let (pending, closed) = (recovery_tabs(Some(record)), closed_tabs(Some(record)));
+    if let Some(native) = record.raw.get_mut("rust_ui").and_then(Value::as_object_mut) {
+        native.insert("recovery_open_tabs".into(), json!(pending));
+        native.insert("recovery_closed_tabs".into(), json!(closed));
+    }
+    record.raw.insert("tabs".into(), tab_rows(&record.tabs));
+}
+
 fn additive_recovery(old: Option<&TabSet>, latest: Option<&TabSet>) -> bool {
     let Some(latest) = latest else { return false; };
     let pending = recovery_tabs(Some(latest));
     let Some(old) = old else {
         return !latest.tabs.is_empty() && latest.tabs.iter().all(|tab| pending.contains(&tab.session_id));
     };
+    // A launch into a full record first drops the tabs closed longest ago.
+    let gone: HashSet<String> = old.tabs.iter().filter(|tab| !latest.tabs.iter().any(|new| new.session_id == tab.session_id))
+        .map(|tab| tab.session_id.clone()).collect();
+    let mut trimmed = old.clone();
+    if !gone.is_empty() {
+        if latest.tabs.len() < MAX_TABS || !closed_entries(old).iter().take(gone.len()).all(|id| gone.contains(id)) { return false; }
+        forget(&mut trimmed, &gone);
+    }
+    let old = &trimmed;
     if latest.tabs.len() <= old.tabs.len()
         || tab_rows(&latest.tabs[..old.tabs.len()]) != tab_rows(&old.tabs)
         || latest.tabs[old.tabs.len()..].iter().any(|tab| !pending.contains(&tab.session_id)) {
@@ -736,6 +776,7 @@ fn additive_recovery(old: Option<&TabSet>, latest: Option<&TabSet>) -> bool {
         if let Some(native) = raw.get_mut("rust_ui").and_then(Value::as_object_mut) {
             native.remove("recovery_open_tabs");
             native.remove("startup_fresh_slot");
+            if native.get("recovery_closed_tabs") == Some(&json!([])) { native.remove("recovery_closed_tabs"); }
             if native.is_empty() { raw.remove("rust_ui"); }
         }
         raw
@@ -1324,6 +1365,61 @@ mod tests {
         assert!(store.save(&restored).is_err());
         assert_eq!(std::fs::read(store.path()).unwrap(),before);
     }
+    fn session(id: &str) -> crate::discovery::Session {
+        crate::discovery::Session { id: id.into(), title: id.into(), socket: "/unused".into(), scope_key: "/project".into(),
+            clients: None, started_at: "2026".into() }
+    }
+    fn ids(store: &UiStateStore) -> Vec<String> { store.saved_tabs().unwrap().iter().map(|tab| tab.session_id.clone()).collect() }
+
+    #[test]
+    fn a_full_record_forgets_the_tabs_closed_longest_ago() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = UiStateStore::new(dir.path(), "/project", "machine").unwrap();
+        // The oldest tab is still open, and one that was closed is open again.
+        store.remember_session(&session("open")).unwrap();
+        for number in 0..300 {
+            let id = format!("closed-{number}");
+            store.remember_session(&session(&id)).unwrap_or_else(|error| panic!("session {number}: {error}"));
+            store.update_tab_intent(&[id], &[]).unwrap();
+            if number == 1 { store.reopen_session(&session("closed-1")).unwrap(); }
+        }
+        let saved = ids(&store);
+        assert_eq!(saved.len(), MAX_TABS);
+        assert_eq!(saved[..3], ["open", "closed-1", "closed-46"]);
+        assert_eq!(saved.last().unwrap(), "closed-299");
+        // Open tabs are never dropped. The bound for them stays as it was.
+        let mut store = UiStateStore::new(dir.path(), "/project", "other").unwrap();
+        for number in 0..=MAX_TABS { store.remember_session(&session(&format!("open-{number}"))).unwrap(); }
+        assert!(store.remember_session(&session("one-too-many")).is_err());
+        assert_eq!(ids(&store).len(), MAX_TABS + 1);
+    }
+
+    #[test]
+    fn a_window_keeps_saving_its_layout_when_a_launch_made_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut window = UiStateStore::new(dir.path(), "/project", "machine").unwrap();
+        let mut app = App::default();
+        app.groups[0].tabs.push("open".into());
+        app.detached_this_run = (1..MAX_TABS).map(|number| format!("closed-{number}")).collect();
+        app.collections = vec![Collection { name: "Named".into(), sessions: vec!["closed-1".into(), "closed-2".into()], collapsed: false, colour: None }];
+        window.save(&app).unwrap();
+        // launch::spawn records the new session through a store of its own.
+        UiStateStore::new(dir.path(), "/project", "machine").unwrap().remember_session(&session("fresh")).unwrap();
+        app.groups[0].tabs.push("fresh".into());
+        window.save(&app).unwrap();
+        let saved = ids(&window);
+        assert_eq!((saved.len(), saved[0].as_str(), saved[1].as_str(), saved[2].as_str()), (MAX_TABS, "open", "fresh", "closed-2"));
+        let mut again = App::default();
+        let reloaded = UiStateStore::new(dir.path(), "/project", "machine").unwrap();
+        assert!(reloaded.restore(&mut again, &["open".into(), "fresh".into()]));
+        assert_eq!(again.groups[0].tabs, ["open", "fresh"]);
+        assert_eq!(again.collections[0].sessions, ["closed-2"]);
+        // Dropping anything but the tabs closed longest ago is still a foreign change.
+        let mut other = UiStateStore::new(dir.path(), "/project", "machine").unwrap();
+        other.forget_sessions(&HashSet::from(["closed-9".into()])).unwrap();
+        assert!(window.save(&app).is_err());
+    }
+
     #[test]
     fn saved_only_restore_keeps_archived_focus_and_adds_one_usable_tab() {
         let dir=tempfile::tempdir().unwrap();

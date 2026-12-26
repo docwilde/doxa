@@ -196,7 +196,7 @@ async fn cancellation_interrupts_and_reaps_appserver_process_group() {
     std::fs::create_dir_all(&cache).unwrap();
     let dir = tempfile::tempdir_in(cache).unwrap();
     let executable = dir.path().join("fake-codex");
-    let marker = dir.path().join("descendant-survived");
+    let descendant = dir.path().join("descendant-pid");
     let script = r#"#!/usr/bin/env python3
 import json, subprocess, sys, time
 
@@ -206,27 +206,66 @@ init=read(); send({'id':init['id'],'result':{}})
 assert read()['method']=='initialized'
 thread=read(); send({'id':thread['id'],'result':{'thread':{'id':'thread_1'}}})
 turn=read(); send({'id':turn['id'],'result':{'turn':{'id':'turn_1'}}})
-subprocess.Popen(['/bin/sh','-c','sleep 1; touch __MARKER__'])
+open('__PID__','w').write(str(subprocess.Popen(['/bin/sleep','60']).pid))
 request=read()
 assert request['method']=='turn/interrupt'
-time.sleep(3)
-"#.replace("__MARKER__", marker.to_str().unwrap());
+time.sleep(60)
+"#.replace("__PID__", descendant.to_str().unwrap());
     std::fs::write(&executable, script).unwrap();
     let mut perms = std::fs::metadata(&executable).unwrap().permissions();
     perms.set_mode(0o700);
     std::fs::set_permissions(&executable, perms).unwrap();
     let options = AppServerOptions { executable, cwd: dir.path().to_path_buf(), model: None,
         sandbox: SandboxMode::WorkspaceWrite, permission: CodexPermission::OnRequest, resume_thread: None,
-        turn_timeout: Duration::from_secs(5) };
+        turn_timeout: Duration::from_secs(60) };
     let mut driver = AppServerDriver::spawn(options, |s| s.to_owned()).await.unwrap();
     let cancel = CancellationToken::new();
     let trigger = cancel.clone();
-    tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(100)).await; trigger.cancel(); });
-    assert!(matches!(driver.run_turn("hello", &cancel, |_| {}).await,
+    let pid_file = descendant.clone();
+    tokio::spawn(async move { while !pid_file.exists() { tokio::time::sleep(Duration::from_millis(10)).await; } trigger.cancel(); });
+    let mut settled = false;
+    // This server never confirms, so the end of the turn stays unknown.
+    assert!(matches!(driver.run_turn("hello", &cancel, |event| settled |= event.kind == "turn_done").await,
         Err(doxa_engines::codex_appserver::AppServerError::Cancelled)));
+    assert!(!settled);
+    let pid: i32 = std::fs::read_to_string(&descendant).unwrap().parse().unwrap();
     drop(driver);
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(!marker.exists(), "app-server descendant survived cancellation");
+    for _ in 0..200 {
+        if unsafe { libc::kill(pid, 0) } != 0 { return; }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("app-server descendant survived cancellation");
+}
+
+#[tokio::test]
+async fn an_interrupt_settles_with_the_servers_own_end_of_the_turn() {
+    for limit in [false, true] {
+        let (_dir, mut options) = fake();
+        let script = std::fs::read_to_string(&options.executable).unwrap()
+            .replace("send({'id':turn['id'],'result':{'turn':{'id':'turn_1'}}})", r#"send({'id':turn['id'],'result':{'turn':{'id':'turn_1'}}})
+request = read()
+assert request['method'] == 'turn/interrupt' and request['params'] == {'threadId':'thread_1','turnId':'turn_1'}
+send({'id':request['id'],'result':{}})
+send({'method':'turn/completed','params':{'threadId':'thread_1','turn':{'id':'turn_1','status':'interrupted','error':None}}})
+sys.exit(0)
+"#);
+        std::fs::write(&options.executable, script).unwrap();
+        options.turn_timeout = if limit { Duration::from_millis(200) } else { Duration::from_secs(60) };
+        let mut driver = AppServerDriver::spawn(options, |s| s.to_owned()).await.unwrap();
+        let cancel = CancellationToken::new();
+        if !limit {
+            let trigger = cancel.clone();
+            tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(100)).await; trigger.cancel(); });
+        }
+        let mut terminal = None;
+        let result = driver.run_turn("hello", &cancel, |event| if event.kind == "turn_done" { terminal = Some(event.data); }).await;
+        let expected = if limit { "Codex turn stopped because it reached its time limit" } else { "Codex turn interrupted" };
+        assert!(matches!(result, Err(doxa_engines::codex_appserver::AppServerError::Server(ref message)) if message == expected), "{result:?}");
+        let terminal = terminal.unwrap();
+        assert_eq!((&terminal["status"], &terminal["error"], &terminal["usage_complete"]),
+            (&serde_json::json!("interrupted"), &serde_json::json!(expected), &serde_json::json!(false)));
+        driver.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -430,7 +469,9 @@ async fn waiting_for_input_is_cancellable_and_resolves_the_ui() {
     let script = std::fs::read_to_string(&options.executable).unwrap()
         .replace("send({'id':turn['id'],'result':{'turn':{'id':'turn_1'}}})", r#"send({'id':turn['id'],'result':{'turn':{'id':'turn_1'}}})
 send({'id':91,'method':'item/tool/requestUserInput','params':{'threadId':'thread_1','turnId':'turn_1','itemId':'ask_1','questions':[{'id':'q','question':'Choose?','options':[{'label':'Yes'}]}]}})
-read()
+assert read()['method'] == 'turn/interrupt'
+send({'method':'turn/completed','params':{'threadId':'thread_1','turn':{'id':'turn_1','status':'interrupted','error':None}}})
+sys.exit(0)
 "#);
     std::fs::write(&options.executable, script).unwrap();
     let mut driver = AppServerDriver::spawn(options, str::to_owned).await.unwrap();
@@ -442,9 +483,45 @@ read()
         if event.kind == "needs_input" {cancel.cancel();}
         if event.kind == "needs_input_resolved" {resolved = true;}
     }, |frame| inbox.begin(frame, str::to_owned).map(Some)).await;
-    assert!(matches!(result, Err(doxa_engines::codex_appserver::AppServerError::Cancelled)));
+    assert!(matches!(result, Err(doxa_engines::codex_appserver::AppServerError::Server(ref message)) if message == "Codex turn interrupted"), "{result:?}");
     assert!(resolved && started.elapsed() < Duration::from_secs(1));
     driver.shutdown().await;
+}
+
+/// A user who is away must not cost the turn. The time Codex works still counts.
+#[tokio::test]
+async fn the_turn_clock_stands_still_while_a_question_waits_for_the_user() {
+    use doxa_engines::codex_interaction::InputInbox;
+    for works_too_long in [false, true] {
+        let (_dir, mut options) = fake();
+        let end = if works_too_long { "assert read()['method'] == 'turn/interrupt'\nstatus='interrupted'" } else { "status='completed'" };
+        let script = std::fs::read_to_string(&options.executable).unwrap()
+            .replace("send({'id':turn['id'],'result':{'turn':{'id':'turn_1'}}})", &r#"send({'id':turn['id'],'result':{'turn':{'id':'turn_1'}}})
+send({'id':91,'method':'item/tool/requestUserInput','params':{'threadId':'thread_1','turnId':'turn_1','itemId':'ask_1','questions':[{'id':'q','question':'Choose?','options':[{'label':'Yes'}]}]}})
+assert read()['result'] == {'answers':{'q':{'answers':['Yes']}}}
+__END__
+send({'method':'turn/completed','params':{'threadId':'thread_1','turn':{'id':'turn_1','status':status,'error':None}}})
+sys.exit(0)
+"#.replace("__END__", end));
+        std::fs::write(&options.executable, script).unwrap();
+        options.turn_timeout = Duration::from_millis(700);
+        let mut driver = AppServerDriver::spawn(options, str::to_owned).await.unwrap();
+        let inbox = std::sync::Arc::new(InputInbox::default());
+        let desk = inbox.clone();
+        let result = driver.run_turn_interactive("hello", &CancellationToken::new(), move |event| {
+            if event.kind == "needs_input" {
+                let (desk, id) = (desk.clone(), event.data["id"].as_str().unwrap().to_owned());
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    desk.answer(&id, &serde_json::json!({"answers":{"q":"Yes"}})).unwrap();
+                });
+            }
+        }, |frame| inbox.begin(frame, str::to_owned).map(Some)).await;
+        if works_too_long {
+            assert!(matches!(result, Err(doxa_engines::codex_appserver::AppServerError::Server(ref message)) if message.contains("time limit")), "{result:?}");
+        } else { assert!(result.is_ok(), "{result:?}"); }
+        driver.shutdown().await;
+    }
 }
 
 #[tokio::test]

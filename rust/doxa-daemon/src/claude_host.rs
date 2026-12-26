@@ -37,7 +37,8 @@ struct Shared {
     store: TranscriptStore,
     enabled: bool,
     failed: AtomicBool,
-    failure_reason: Mutex<Option<&'static str>>,
+    /// The first reason, and whether the saved session must stay closed.
+    failure_reason: Mutex<Option<(&'static str, bool)>>,
     active: AtomicBool,
     closing: AtomicBool,
     cancelled: AtomicBool,
@@ -69,21 +70,30 @@ impl Shared {
         *self.background_tasks.lock().unwrap() = snapshot.clone();
         self.report(ProviderEvent::Event(json!({"type":"background_tasks","data":snapshot})));
     }
+    /// What is saved may be wrong or unsafe: the session stays closed.
     fn fail(&self, reason: &'static str) {
-        let mut first = self.failure_reason.lock().unwrap_or_else(|error| error.into_inner());
-        first.get_or_insert(reason);
+        self.stop(reason);
+        if let Some((_, closed)) = self.failure_reason.lock().unwrap_or_else(|error| error.into_inner()).as_mut() { *closed = true; }
+    }
+    /// A limit was hit. That says nothing against what is saved, so the session
+    /// can be opened again. A scrub or write that fails calls `fail` itself.
+    fn stop(&self, reason: &'static str) {
+        self.failure_reason.lock().unwrap_or_else(|error| error.into_inner()).get_or_insert((reason, false));
         self.failed.store(true, Ordering::Release);
     }
     fn failure_reason(&self) -> Option<&'static str> {
-        *self.failure_reason.lock().unwrap_or_else(|error| error.into_inner())
+        self.failure_reason.lock().unwrap_or_else(|error| error.into_inner()).map(|(reason, _)| reason)
     }
     fn scrub(&self, text: &str) -> Result<String, String> {
         self.lore
             .lock()
             .map_err(|_| "LORE scrub unavailable")?
             .scrub(text)
-            .map_err(|_| {
-                self.fail("LORE scrub failed; Claude data withheld");
+            .map_err(|error| {
+                // A text over LORE's size limit is withheld. LORE itself works.
+                if !matches!(error, doxa_lore::LoreError::FrameTooLarge) {
+                    self.fail("LORE scrub failed; Claude data withheld");
+                }
                 "LORE scrub failed; Claude data withheld".into()
             })
     }
@@ -173,7 +183,8 @@ impl Shared {
     /// without LORE, whose failure may be the reason.
     fn save_halt(&self) {
         let running = self.store.read_thread().ok().flatten().is_some_and(|saved| saved["turn_incomplete"] == true);
-        if let Some(reason) = self.failure_reason().filter(|_| running) {
+        let failure = *self.failure_reason.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((reason, true)) = failure.filter(|_| running) {
             let halted = json!({ "halted": reason });
             let _ = self.store.try_write_thread(halted.as_object().unwrap().clone(), |text| Ok(text.to_owned()));
         }
@@ -184,6 +195,11 @@ impl Shared {
         if !self.store.transcript_path().exists() { return Ok(()); }
         let saved = self.store.read_thread().map_err(|_| "Claude checkpoint unavailable")?;
         self.checkpoint(saved.is_none_or(|saved| saved["turn_incomplete"] != false))
+    }
+    /// Whether Claude may compact its context now. With memory off, LORE keeps
+    /// nothing of this session and has nothing to review.
+    fn may_compact(&self) -> bool {
+        if self.enabled { self.review(true) } else { !self.failed.load(Ordering::Acquire) }
     }
     fn review(&self, older: bool) -> bool {
         if !self.enabled || self.failed.load(Ordering::Acquire) || doxa_lore::review_disabled().unwrap_or(true) {
@@ -249,6 +265,8 @@ pub struct ClaudeHost {
     shared: Arc<Shared>,
     admission: Mutex<()>,
     opening_cost: Option<(String, f64)>,
+    /// Held for as long as the CLI may ask for its login.
+    sign_in: Mutex<Option<Arc<doxa_claude::sign_in::SignIn>>>,
 }
 fn init_request() -> Value {
     json!({"subtype":"initialize","sdkMcpServers":["doxa"],"hooks":{"PreCompact":[{"hookCallbackIds":["doxa_pre_compact"],"timeout":200}],"UserPromptSubmit":[{"hookCallbackIds":["doxa_prompt_context"],"timeout":10}]}})
@@ -387,9 +405,9 @@ impl ClaudeHost {
             return Err("Claude sessions require a canonical hyphenated UUID".into());
         }
         let mut lore = LoreClient::open(Duration::from_secs(5))
-            .map_err(|_| "Native LORE scrub unavailable")?;
+            .map_err(|error| format!("Native LORE scrub unavailable: {error}"))?;
         lore.scrub("Claude scrub preflight")
-            .map_err(|_| "Native LORE scrub unavailable")?;
+            .map_err(|error| format!("Native LORE scrub unavailable: {error}"))?;
         let workspace=cwd.to_owned();
         let logical_cwd=doxa_isolation::context_cwd(cwd).map_err(|e|e.to_string())?;
         let cwd = logical_cwd
@@ -477,6 +495,8 @@ impl ClaudeHost {
         // continued request needs a bounded replay after measuring its input.
         let home = doxa_claude::isolation::prepare()
             .map_err(|error| format!("Claude private configuration unavailable: {error}"))?;
+        let sign_in = doxa_claude::sign_in::share(executable)
+            .map_err(|error| format!("Claude sign-in could not be shared with this session: {error}"))?;
         let plugins = doxa_claude::isolation::adopted_plugins()
             .map_err(|_| "Claude plugin adoption unavailable")?;
         // The provider's private home contains credentials/artifacts, never
@@ -586,6 +606,7 @@ impl ClaudeHost {
             shared,
             admission: Mutex::new(()),
             opening_cost: spent.map(|spent| (provider_session, spent)),
+            sign_in: Mutex::new(sign_in),
         })
     }
     fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -603,6 +624,8 @@ impl ClaudeHost {
         if let Some(worker) = self.worker.lock().unwrap().take() {
             let _ = worker.join();
         }
+        // The daemon may exit without dropping its host.
+        self.sign_in.lock().unwrap().take();
         if !self.shared.routed { if let Some(agent) = &self.shared.agent { agent.close(); } }
         let _reviewed = self.shared.review(false);
         let indexed = !self.shared.enabled
@@ -656,7 +679,7 @@ impl ClaudeHost {
             self.shared.cancelled.store(false, Ordering::Release);
         }
         if text.trim_start().starts_with("/compact")
-            && (text.trim() != "/compact" || !self.shared.review(true))
+            && (text.trim() != "/compact" || !self.shared.may_compact())
         {
             self.shared.active.store(false, Ordering::Release);
             emit(not_sent(
@@ -1145,6 +1168,41 @@ struct StreamOutput {
     parent: Option<String>,
     scrubber: StreamScrubber,
 }
+/// Largest message of one transcript row, below the limits of the row and LORE.
+const MAX_MESSAGE: usize = 768 * 1024;
+const TOO_LARGE: &str = "[Too large for the DOXA transcript. Claude has the complete content.]";
+/// Images and PDFs stay with Claude. A transcript has no use for their bytes.
+fn omit_media(value: &mut Value) {
+    match value {
+        Value::Object(fields) if fields.get("type").is_some_and(|kind| kind == "base64") && fields.get("data").is_some_and(Value::is_string) => {
+            fields.insert("data".into(), json!("[omitted from the DOXA transcript]"));
+        }
+        Value::Object(fields) => fields.values_mut().for_each(omit_media),
+        Value::Array(items) => items.iter_mut().for_each(omit_media),
+        _ => {}
+    }
+}
+/// Replace the largest contents until the message fits its row. The blocks stay,
+/// so that calls still match their results.
+fn fit_message(message: &mut Value) {
+    let size = |value: &Value| value.to_string().len();
+    if size(message) <= MAX_MESSAGE { return; }
+    let content = &mut message["content"];
+    let Some(blocks) = content.as_array_mut() else { *content = json!(TOO_LARGE); return; };
+    let mut total: usize = blocks.iter().map(size).sum();
+    let mut largest: Vec<_> = blocks.iter_mut().map(|block| (size(block), block)).collect();
+    largest.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    for (bytes, block) in largest {
+        if total <= MAX_MESSAGE / 2 { return; }
+        match block["type"].as_str() {
+            Some("tool_use") => block["input"] = json!({"omitted":TOO_LARGE}),
+            Some("tool_result") => block["content"] = json!(TOO_LARGE),
+            _ => *block = json!({"type":"text","text":TOO_LARGE}),
+        }
+        total = total - bytes + size(block);
+    }
+}
+
 /// Public durable text is framed across assistant blocks and records, while
 /// tool structure stays in its original record order. CLI state is untouched.
 #[derive(Default)]
@@ -1445,7 +1503,7 @@ fn save_between_turns(durable: &mut DurableTurn, shared: &Shared) {
 /// session can be opened again.
 fn save_all(durable: &mut DurableTurn, shared: &Shared) {
     if durable.flush(shared, true).is_err() {
-        shared.fail("Claude durable transcript could not be finalized safely");
+        shared.stop("Claude durable transcript could not be finalized safely");
     }
     *durable = DurableTurn::default();
     shared.checkpoint_finished();
@@ -2023,7 +2081,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                             Ok(v) => v,
                             Err(_) => {
                                 let _ =
-                                    resolve(&mut cli, &id, request, &json!({"decision":"deny"}));
+                                    resolve(&mut cli, &id, request, &json!({"decision":"deny","unreviewable":true}));
                                 continue;
                             }
                         };
@@ -2078,7 +2136,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                         if request["callback_id"] == "doxa_pre_compact"
                             && durable.flush(shared, false).is_err()
                         {
-                            shared.fail("Canonical Claude durable transcript framing failed");
+                            shared.stop("Canonical Claude durable transcript framing failed");
                             let _ = cli.respond(&id, Ok(json!({"decision":"block","reason":"Canonical durable transcript framing failed"})));
                             continue;
                         }
@@ -2089,7 +2147,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                             let tx = async_tx.clone();
                             let owned = shared.clone();
                             thread::spawn(move || {
-                                let value = if owned.review(true) {
+                                let value = if owned.may_compact() {
                                     json!({})
                                 } else {
                                     json!({"decision":"block","reason":"LORE review failed or is disabled; compaction refused"})
@@ -2170,7 +2228,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                             streams.len() - 1
                         }
                         None => {
-                            shared.fail("Claude stream channel bound exceeded; data withheld");
+                            shared.stop("Claude stream channel bound exceeded; data withheld");
                             let _ = cli.control(json!({"subtype":"interrupt"}));
                             continue;
                         }
@@ -2183,7 +2241,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                         Ok(text) if text.is_empty() => true,
                         Ok(text) => !overflow && send_event(&events, stream.event(text)),
                         Err(_) => {
-                            shared.fail("Claude stream scrub framing failed; data withheld");
+                            shared.stop("Claude stream scrub framing failed; data withheld");
                             false
                         }
                     };
@@ -2204,7 +2262,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                             .any(|b| matches!(b["type"].as_str(), Some("tool_use" | "tool_result")))
                     });
                 if has_tools && !flush_streams(&mut streams, &shared, &events, true) {
-                    shared.fail("Claude stream could not be flushed safely before tool output");
+                    shared.stop("Claude stream could not be flushed safely before tool output");
                     let _ = cli.control(json!({"subtype":"interrupt"}));
                     turn_deadline = Some(Instant::now() + Duration::from_secs(5));
                 }
@@ -2224,14 +2282,17 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                             !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
                         });
                     }
+                    omit_media(&mut message);
+                    fit_message(&mut message);
+                    let blocks = message["content"].as_array().cloned().unwrap_or_default();
                     match durable.stage(json!({"type":kind,"message":message,"parent_tool_use_id":frame["parent_tool_use_id"],"sessionId":shared.session,"cwd":shared.cwd,"timestamp":crate::iso_now()}), shared) {
                         // After a turn the saved size has to follow the transcript.
                         Ok(true) if terminal_context.is_some()
                             || events.is_none() && !shared.provider_turn.load(Ordering::Acquire) => { shared.checkpoint_finished(); }
                         Ok(_) => {}
-                        Err(_) => {shared.fail("Claude durable transcript could not be staged safely"); let _=cli.control(json!({"subtype":"interrupt"})); turn_deadline=Some(Instant::now()+Duration::from_secs(5));}
+                        Err(_) => {shared.stop("Claude durable transcript could not be staged safely"); let _=cli.control(json!({"subtype":"interrupt"})); turn_deadline=Some(Instant::now()+Duration::from_secs(5));}
                     }
-                    for block in frame["message"]["content"].as_array().into_iter().flatten() {
+                    for block in &blocks {
                         let event = match block["type"].as_str() {
                             Some("tool_use") => Some(
                                 json!({"type":"tool_call","data":{"id":block["id"],"name":block["name"],"input":block["input"],"parent_id":frame["parent_tool_use_id"]}}),
@@ -2258,10 +2319,10 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
             Some("result") => {
                 task_change = task_change.max(tasks.turn_ended(now_ms()));
                 if durable.flush(shared, true).is_err() {
-                    shared.fail("Claude durable transcript could not be finalized safely");
+                    shared.stop("Claude durable transcript could not be finalized safely");
                 }
                 if !flush_streams(&mut streams, &shared, &events, false) {
-                    shared.fail("Claude stream could not be finalized safely");
+                    shared.stop("Claude stream could not be finalized safely");
                 }
                 let mut error = frame["is_error"] == true
                     || provider_failure.is_some()
@@ -2337,7 +2398,7 @@ fn run_broker(mut cli: Cli, commands: Receiver<Command>, shared: &Arc<Shared>, l
                 if frame["subtype"] == "compact_boundary" {
                     send_event(
                         &events,
-                        json!({"type":"compaction","data":{"reason":"Claude context compacted after canonical LORE review"}}),
+                        json!({"type":"compaction","data":{"reason":if shared.enabled {"Claude context compacted after canonical LORE review"} else {"Claude context compacted"}}}),
                     );
                 }
                 task_change = task_change.max(tasks.observe(&frame, now_ms(), &|text| shared.scrub(text).ok()));
@@ -2644,7 +2705,7 @@ for line in sys.stdin:
             worker: Mutex::new(Some(worker)),
             shared,
             admission: Mutex::new(()),
-            opening_cost: None,
+            opening_cost: None, sign_in: Mutex::new(None),
         });
         (dir, host)
     }
@@ -2996,6 +3057,59 @@ for line in sys.stdin:
     }
     fn transcript(host: &ClaudeHost) -> String {
         fs::read_to_string(host.shared.store.transcript_path()).unwrap()
+    }
+    /// A PDF, two screenshots in one tool result and a tool result that is just large: each is one
+    /// row of more than 1 MiB. The transcript names what is missing and the session goes on.
+    #[test]
+    fn rows_too_large_for_the_transcript_never_end_the_session() {
+        let body = r#"if row['type']=='user':
+  data='QUJD'*200000
+  image={'type':'image','source':{'type':'base64','media_type':'image/png','data':data}}
+  def say(role,content): emit({'type':role,'session_id':'$SESSION','message':{'role':role,'content':content}})
+  if 'large' in row['message']['content']:
+   say('assistant',[{'type':'tool_use','id':'call-1','name':'Read','input':{'file_path':'a.pdf'}}])
+   say('user',[{'type':'tool_result','tool_use_id':'call-1','content':[{'type':'text','text':'two pages'},image,image]}])
+   say('user',[{'type':'document','source':{'type':'base64','media_type':'application/pdf','data':data+data}}])
+   say('assistant',[{'type':'tool_use','id':'call-2','name':'Write','input':{'file_path':'b','content':'word '*300000}}])
+   say('user',[{'type':'tool_result','tool_use_id':'call-2','is_error':True,'content':'line '*300000}])
+  say('assistant',[{'type':'text','text':'done with it. '}])
+  emit({'type':'result','session_id':'$SESSION','is_error':False})
+"#.replace("$SESSION", SESSION);
+        let (_dir, host) = fixture(&body);
+        for prompt in ["large", "next"] {
+            let mut events = Vec::new();
+            host.prompt(prompt, &mut |event| events.push(event));
+            assert_eq!(events.last().unwrap()["data"]["is_error"], false, "{prompt}: {}", events.last().unwrap());
+            if prompt == "large" {
+                let results: Vec<_> = events.iter().filter(|event| event["type"] == "tool_result").collect();
+                assert_eq!((results.len(), &results[1]["data"]["is_error"]), (2, &json!(true)));
+                assert!(events.iter().all(|event| event.to_string().len() < 64 * 1024), "clients get no pixels either");
+            }
+        }
+        assert_resumable(&host);
+        assert!(host.shutdown());
+        let saved = transcript(&host);
+        assert!(saved.len() < 64 * 1024, "{}", saved.len());
+        let rows: Vec<Value> = saved.lines().map(|row| serde_json::from_str(row).unwrap()).collect();
+        let blocks: Vec<&Value> = rows.iter().filter_map(|row| row["message"]["content"].as_array()).flatten().collect();
+        let kinds: Vec<_> = blocks.iter().map(|block| block["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["tool_use", "tool_result", "document", "tool_use", "tool_result", "text", "text"], "calls and results still match");
+        assert_eq!((&blocks[1]["tool_use_id"], &blocks[1]["content"][0]["text"]), (&json!("call-1"), &json!("two pages")));
+        assert_eq!((&blocks[4]["tool_use_id"], &blocks[4]["content"]), (&json!("call-2"), &json!(TOO_LARGE)));
+    }
+    /// A limit says nothing against what is saved: only the running process ends.
+    #[test]
+    fn a_limit_does_not_close_the_saved_session() {
+        let (_dir, host) = fixture("");
+        host.shared.checkpoint(true).unwrap();
+        host.shared.stop("a limit");
+        assert_eq!(host.shared.failure_reason(), Some("a limit"));
+        host.shared.save_halt();
+        assert!(host.shared.store.read_thread().unwrap().unwrap()["halted"].is_null());
+        host.shared.fail("a failed write");
+        host.shared.save_halt();
+        assert_eq!(host.shared.store.read_thread().unwrap().unwrap()["halted"], "a limit", "the first cause is named");
+        host.shutdown();
     }
     #[test]
     fn rows_a_background_agent_sends_after_the_turn_are_saved() {

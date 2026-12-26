@@ -134,7 +134,7 @@ fn jev_low_confidence_contradictory_uncited_and_empty_snapshot_decisions_are_unc
 }
 
 #[test]
-fn jev_malformed_outage_and_unsupplied_citations_retain_unknown_reservations() {
+fn jev_malformed_outage_and_unsupplied_citations_retain_reservations_without_a_shadow_pause() {
     for case in 0..11 {
         let (_dir,context,snapshot)=fixture(Mode::Shadow);let body=supervisor_request(&context,&snapshot);
         let mut raw=response(&body,"drifted","task_scope","host-checkpoint");
@@ -154,9 +154,9 @@ fn jev_malformed_outage_and_unsupplied_citations_retain_unknown_reservations() {
         let (result,_)=evaluate_mock(&context,&body,reply,if case==10 {503} else {200});
         let error=result.unwrap_err();assert!(!error.to_string().contains("PRIVATE-INJECTED-SERVER"));
         if case==10 {assert_eq!(error.to_string(),"independent review service refused","fixture must deliver the HTTP outage status");}
-        let state=state(&context);assert!(state.accounting_unknown && state.paused,"case {case}");
+        let state=state(&context);assert!(!state.accounting_unknown && !state.paused,"case {case}");
         assert_eq!(state.calls,1);assert!(state.reserved_usd>0.0);assert_eq!(state.actual_estimated_usd,0.0);
-        assert!(crate::resume_review(&context,&context.charter_sha256).is_err());
+        assert!(crate::resume_review(&context,&context.charter_sha256).is_ok());
     }
 }
 
@@ -226,10 +226,11 @@ fn snap_outages_keep_reserved_spend_and_enforced_review_pause() {
         context.review.supervisor=Some(Model::parse("subq:subq-snap-1.2").unwrap());
         let body=supervisor_request(&context,&snapshot);
         let (endpoint,thread)=server(json!({"detail":{"error_type":"fixture_error","message":"untrusted provider text"}}).to_string(),status);
-        assert!(evaluate_request_at(&context,context.review.supervisor.as_ref().unwrap(),&body,&endpoint,"fixture-key").is_err());
+        let error=evaluate_request_at(&context,context.review.supervisor.as_ref().unwrap(),&body,&endpoint,"fixture-key").unwrap_err();
         assert_eq!(thread.join().unwrap(),body);
-        let state=crate::read_private::<State>(&context.state_path,crate::MAX_STATE).unwrap();
-        assert!(state.reserved_usd>0.0);assert_eq!(state.calls,1);assert!(state.accounting_unknown && state.paused);
+        let state=crate::apply_supervisor(&context,Err(error.to_string())).unwrap();
+        assert!(state.reserved_usd>0.0);assert_eq!(state.calls,1);assert!(!state.accounting_unknown && state.paused);
+        assert!(!crate::resume_review(&context,&context.charter_sha256).unwrap().paused,"the owner can continue");
         assert!(!serde_json::to_string(&state).unwrap().contains("untrusted provider text"));
     }
 }

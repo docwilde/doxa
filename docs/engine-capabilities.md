@@ -60,6 +60,10 @@ Antigravity provides standalone text sessions on native Linux. DOXA obtains mode
 
 Continuing a saved session measures its history together with the new request before sending that request. Native engines use provider context telemetry and configured compaction thresholds where available; API engines conservatively bound the serialized request, including system text and tools. DOXA reserves response headroom and keeps fitting conversations intact. When input exceeds the budget, it keeps the newest turns, marks omitted or clipped content, and retains the complete original transcript. The continuation notice distinguishes provider token counts from byte bounds and identifies a conservative budget when the effective model limit is unavailable. Reviewed compaction checkpoints remain usable.
 
+With memory off, LORE keeps nothing of a session, so every engine compacts without a review. With memory on, a review that fails or is disabled prevents the compaction. Codex then ends that turn with its full context, and the session goes on.
+
+A DeepSeek, GLM or Router conversation holds 512 saved messages (256 turns) and 8 MiB. DOXA refuses a prompt whose answer would no longer fit before anything is sent, so it costs nothing, and names `/compact`. The original transcript stays complete; once its record reaches 16 MiB, only a new session helps.
+
 Codex `on-request` reviews protected commands, file changes, and permission profiles inline. `auto` retains its sandbox; `full-access` removes that sandbox. In beta.47, authoritative Codex `full-access` also admits the exact registered built-in peer list, send and history tools without a second DOXA approval. Exact session IDs, scope, credential scrubbing, rate and fleet checks still apply. `on-request` and `auto` retain peer review; changing to Auto during a turn leaves a pending peer review actionable. LORE, child-session and external MCP review gates remain active. DeepSeek and GLM have no provider permission mode; their peer and LORE calls are individually reviewed. Optional vendor workspace reads are off by default. Explicit external MCP tools are available to API workers, with mandatory one-call review, server-qualified names and scrubbed bounded results; native CLI workers retain their own MCP ownership. See [external API MCP tools](vendor-mcp.md). External MCP charges are unknown and outside the model allowance.
 
 Incoming direct and broadcast peer messages can start a model turn when Settings → Session →
@@ -80,14 +84,14 @@ Router Auto is a target-selection choice, separate from permission mode. It does
 not grant permissions. API workers keep their narrower tool surface; native
 Claude/Codex workers use existing protected command/file review controls. Each turn checks configured target
 eligibility, and the UI keeps effective worker identity separate from Auto or
-the pin. Router owns aggregate durable routing/worker reservations; an attempted
-Jev call with unknown usage withholds worker execution. Configured descriptions
+the pin. Router owns aggregate durable routing/worker reservations; a request
+that never reports its usage counts with its reservation. Configured descriptions
 are operator policy and token-based price bounds are estimates. See the
 [router operator guide](jev-router.md) for fallback and resume limits.
 
 Bare router `/compact` uses the pin, last ordinary worker or configured fallback
 without changing Auto/pin. Completed canonical-source LORE review precedes the
-bounded API summary, with aggregate budget and unknown-usage limits still active.
+bounded API summary, within the aggregate budget.
 A CLI pin/last worker is refused for compaction; explicitly pin an eligible API
 summary target.
 The UI keeps summary-worker status separate from ordinary routing. The pinned

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Local protocol-only fixture: a clean turn followed by unsettled compaction.
+"""Local protocol-only fixture: a clean turn followed by compaction.
 
-No hook command, reviewer, provider or network request is executed here.
+No reviewer, provider or network request is executed here. Mode "hook" runs the
+hook command DOXA installed, as Codex does, and ends the turn by its answer.
 """
 import json
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -70,6 +72,8 @@ send({"id": request["id"], "result": {"thread": {"id": "thread-1"}, "model": "gp
 count = 0
 while True:
     request = read()
+    if request["method"] == "turn/interrupt":
+        continue
     if request["method"] == "account/rateLimits/read":
         send({"id": request["id"], "result": {"rateLimits": {"limitId": "codex", "primary": {"usedPercent": 20, "windowDurationMins": 300}}}})
         continue
@@ -77,7 +81,17 @@ while True:
     count += 1
     turn = f"turn-{count}"
     send({"id": request["id"], "result": {"turn": {"id": turn}}})
-    if count == 1:
+    if count == 2 and mode == "hook":
+        event = {"hook_event_name": "PreCompact", "trigger": "auto", "session_id": "thread-1", "transcript_path": str(root / "rollout.jsonl")}
+        answer = json.loads(subprocess.run(row["command"], shell=True, input=json.dumps(event), capture_output=True, text=True).stdout)
+        allowed = answer["continue"] is True
+        run = {"eventName": "preCompact", "source": "sessionFlags", "sourcePath": "/<session-flags>/config.toml", "handlerType": "command", "executionMode": "sync", "status": "completed" if allowed else "stopped"}
+        notice("hook/started", run=run)
+        notice("hook/completed", run=run)
+        if allowed:
+            notice("item/completed", item={"id": "compact-1", "type": "contextCompaction"})
+        notice("turn/completed", turn={"id": turn, "status": "completed" if allowed else "failed", "error": None})
+    elif count == 1 or mode == "hook":
         notice("thread/tokenUsage/updated", tokenUsage={"last": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}, "total": {"inputTokens": 0, "outputTokens": 0, "cachedInputTokens": 0}, "modelContextWindow": 32000})
         notice("turn/completed", turn={"id": turn, "status": "completed", "error": None})
     elif mode == "unreviewed":
@@ -86,5 +100,5 @@ while True:
         run = {"eventName": "preCompact", "source": "sessionFlags", "sourcePath": "/<session-flags>/config.toml", "handlerType": "command", "executionMode": "sync", "status": "failed" if mode == "failed" else "blocked"}
         notice("hook/started", run=run)
         notice("hook/completed", run=run)
-    # On the second turn deliberately withhold the terminal and usage. The
+    # In the other modes deliberately withhold the terminal and usage. The
     # host must stop this process, preserve the dirty guard and never retry.

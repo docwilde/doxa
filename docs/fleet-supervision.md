@@ -84,9 +84,9 @@ call/spend ceilings, and one bounded HTTP attempt. The published
 $0.042/M input tokens with free output, 32k tokens for state plus the longest
 question and 64k total input. DOXA conservatively bounds those inputs by bytes
 and exposes at most 65 current checkpoint references. Oversized snapshots are
-refused before a reservation. Invalid replies or outages after reservation
-retain the hold and make accounting unknown; that spend uncertainty blocks
-recovery even in shadow mode. There is no automatic retry or provider switch.
+refused before a reservation. An invalid reply or an outage after the
+reservation counts the whole reservation as spent. There is no automatic retry
+or provider switch.
 
 Local synthetic HTTP fixtures exercise this role, transport and accounting;
 no live Jev supervisor or consented quality corpus has been evaluated. TypeSafe
@@ -218,7 +218,8 @@ Docker socket. It has a read-only source mount, bounded scratch, memory, PIDs,
 CPU, output and a deadline. The command returns signed `git_diff` and
 `test_result` artifact IDs; a passing test only describes that exact source
 snapshot. Completion messages must cite both IDs. Changed source, a different
-worker or image, an altered receipt, and a failed test are refused. Test
+worker or image, an altered receipt, and a failed test are refused. The image
+may be pinned by the content ID of a local build or by a registry digest. Test
 execution never releases a dependent worker or grants scope. The first slice
 limits source to 4,096 files, 128 MiB total and 8 MiB per file; symlinks and
 special files fail closed. Ignored files outside the approved assignment scope
@@ -342,18 +343,24 @@ bound and a hard 512 output token cap at the recorded owner-approved rates.
 Defaults are $100/M input and output, not a claim about the selected model's
 price. `--review-input-price` and `--review-output-price` change these estimates.
 Pinned Jev 1.13 uses its documented $0.042/M input-only rate. UI status labels
-reservations and token-based usage as estimates, not invoices. Usage exceeding
-a reservation, or a reserved call failing without verified usage, makes accounting
-unknown and prevents automatic recovery. The failed reservation and prior verified
-usage subtotal remain recorded; resume cannot clear that uncertainty.
+reservations and token-based usage as estimates, not invoices. A call that fails
+without verified usage counts as spent with its whole reservation. DOXA does not
+repeat it; the next message or checkpoint starts its own call within the same
+ceilings. Enforce mode then pauses as for any missing review, and the owner can
+continue. Usage above a reservation makes accounting unknown: it pauses the run
+in both modes, allows no further review, and resume cannot clear it.
+
+A lost slot stays in later checkpoints with `slot_lost: true`. Its missing Git
+evidence does not pause the fleet, but a change outside its scope still does.
+Workers that depend on a lost worker keep waiting; stop the run to end them.
 
 The Fleet view shows model selections, mode, alignment, pause reason, charter
 hash, reservation estimates, and calls. After reviewing the evidence, explicitly
 continue with `/fleet continue RUN CHARTER_SHA256` (or `doxa fleet continue`).
 Resume revalidates daemon identity and the frozen charter; a changed host PID or
 unknown spend requires investigation. In enforce mode, a reviewer failure preserves live worker
-state and holds new delegation until human recovery. Shadow records outages
-without imposing a semantic pause. Stop remains available.
+state and holds new delegation until human recovery. Shadow records outages and
+an exhausted review budget without a pause. Stop remains available.
 Fleet assignments pin daemon identity, so both isolation migration RPCs are
 refused while the guard is installed. Stop and review a new fleet to change the
 execution backend; same-container network changes retain the pinned identity.

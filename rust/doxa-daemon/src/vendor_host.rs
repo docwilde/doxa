@@ -15,6 +15,8 @@ use tokio::sync::watch;
 const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 const EVENT_TEXT_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_STREAM_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const CONVERSATION_FULL: &str = "This conversation has no room for another answer. Run /compact, then send the prompt again";
+const RECORD_FULL: &str = "The saved record of this conversation is full. Start a new session";
 
 /// A provider may omit usage or return a different model. Once that happens,
 /// later turn estimates remain useful but the running session sum is unknown.
@@ -421,6 +423,17 @@ impl VendorHost {
         Ok(())
     }
 
+    /// Whether the next turn can be kept. Checked before anything is billed.
+    pub(super) fn answer_room(&self, prompt: &str) -> Result<(), &'static str> {
+        let history = self.history.lock().unwrap();
+        let mut messages = self.context_messages(&history);
+        messages.push(json!({"role":"system"}));
+        messages.push(json!({"role":"user","content":prompt}));
+        doxa_vendors::check_answer_room(&messages).map_err(|_| CONVERSATION_FULL)?;
+        let bytes = (doxa_vendors::ANSWER_ROOM_BYTES + 2 * prompt.len()) as u64;
+        if self.store.vendor_turn_fits(&history, bytes).unwrap_or(false) { Ok(()) } else { Err(RECORD_FULL) }
+    }
+
     pub(super) fn resume_context_pending(&self) -> bool { self.resume_preflight.load(Ordering::Acquire) }
 
     pub(super) fn prepare_router_resume(&self, text: &str, input_cap: usize,
@@ -668,7 +681,8 @@ impl VendorHost {
             "usage_complete":true,"model_consistent":true,"usage_scope":"turn","usage_source":"vendor_response",
             "summary_attempted":false,"original_messages":0,"cost_usd":null,"session_cost_usd":null});
         let run = (|| -> Result<(), &'static str> {
-            if !self.lore_enabled || doxa_lore::review_disabled().unwrap_or(true) { return Err("LORE review is disabled; managed compaction blocked"); }
+            // With memory off, LORE keeps nothing of this session and has nothing to review.
+            if self.lore_enabled && doxa_lore::review_disabled().unwrap_or(true) { return Err("LORE review is disabled; managed compaction blocked"); }
             if self.storage_uncertain.load(Ordering::Acquire) || self.scrub_failed.load(Ordering::Acquire) { return Err("Vendor source storage or scrubbing is unavailable"); }
             if self.closing.load(Ordering::Acquire) { return Err("Vendor session is stopping"); }
             let (sender, cancel) = watch::channel(false);
@@ -702,10 +716,10 @@ impl VendorHost {
             // storage and its exact source proof remain unchanged, and the
             // supervisor receipt binds the router identity and summary target.
             let review_engine = if routed.is_some() { self.vendor().engine_id() } else { self.storage_engine() };
-            let approved = doxa_engines::review_worker::review(&executable,&metadata,review_engine,doxa_engines::review_worker::REVIEW_TIMEOUT,
+            let approved = !self.lore_enabled || doxa_engines::review_worker::review(&executable,&metadata,review_engine,doxa_engines::review_worker::REVIEW_TIMEOUT,
                 || *cancel.borrow() || self.closing.load(Ordering::Acquire)).map_err(|_| "LORE review owner failed; original context retained")?;
             if !approved { return Err("LORE review did not complete; original context retained"); }
-            emit(json!({"type":"lore_review_completed","data":{"before":"compaction"}}));
+            if self.lore_enabled { emit(json!({"type":"lore_review_completed","data":{"before":"compaction"}})); }
             if *cancel.borrow() || self.closing.load(Ordering::Acquire) { return Err("Managed compaction cancelled; original context retained"); }
             let source_matches = || -> std::io::Result<bool> {
                 let matches = (|| Ok(*self.history.lock().unwrap() == originals
@@ -789,9 +803,9 @@ impl VendorHost {
                 source_matches()
             }).map_err(|_| "Reviewed compaction source changed; original context retained")?;
             *self.compact_context.lock().unwrap() = Some((originals.len(),summary));
-            emit(json!({"type":"compaction_done","data":{"reviewed":true,"compaction_semantics":"doxa_managed_summary","original_messages":originals.len()}}));
+            emit(json!({"type":"compaction_done","data":{"reviewed":self.lore_enabled,"compaction_semantics":"doxa_managed_summary","original_messages":originals.len()}}));
             final_data["is_error"] = json!(false);
-            final_data["reviewed"] = json!(true);
+            final_data["reviewed"] = json!(self.lore_enabled);
             Ok(())
         })();
         if let Err(error) = run { final_data["error"] = json!(error); }
@@ -955,6 +969,14 @@ impl VendorHost {
             }
             self.resume_preflight.store(false,Ordering::Release);
             emit_tool(plan.event());
+        }
+        if let Err(message) = self.answer_room(&prompt) {
+            // Nothing was sent, so the cost is known: none.
+            let mut full = done(message);
+            for (field, value) in [("failure_category", json!("history_limit")), ("model", json!(selected_model)), ("model_consistent", json!(true)),
+                ("usage_complete", json!(true)), ("prompt_tokens", json!(0)), ("completion_tokens", json!(0)), ("cost_usd", json!(0.0))] { full["data"][field] = value; }
+            emit_tool(full);
+            return;
         }
         let mut reasoning_chars = 0u64;
         let mut reported_tokens = 0u64;
@@ -1398,6 +1420,7 @@ fn done_vendor_error(error:&Error)->Value {
         Error::MissingCredential(_)=>"Vendor credential unavailable",
         Error::MissingReasoningHistory=>"DeepSeek reasoning history unavailable; start a new session or restart with --effort none",
         Error::UnexpectedToolCall|Error::InvalidToolCall=>"Vendor offered an unavailable tool",
+        Error::HistoryTooLarge=>CONVERSATION_FULL,
         _=>"Vendor turn failed",
     };
     let mut event=done(&format!("{message} ({category})"));event["data"]["failure_category"]=json!(category);event

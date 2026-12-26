@@ -255,16 +255,19 @@ pub fn daemon_binary() -> io::Result<PathBuf> {
         })
 }
 
-fn config() -> Option<toml::Value> {
-    let home = env::var_os("DOXA_HOME")
+/// The owner's settings. A start must refuse a file it cannot read: the spending
+/// limit is in there.
+pub fn config() -> io::Result<Option<toml::Value>> {
+    env::var_os("DOXA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|v| PathBuf::from(v).join(".doxa")))?;
-    config_at(&home.join("config.toml"))
+        .or_else(|| env::var_os("HOME").map(|v| PathBuf::from(v).join(".doxa")))
+        .map(|home| config_at(&home.join("config.toml")))
+        .transpose()
 }
 
-fn config_at(path: &Path) -> Option<toml::Value> {
-    doxa_state::load_config_checked(path).ok().map(toml::Value::Table)
+fn config_at(path: &Path) -> io::Result<toml::Value> {
+    doxa_state::load_config_checked(path).map(toml::Value::Table)
 }
 
 fn configured_string(key: &str, env_key: &str, config: Option<&toml::Value>) -> Option<String> {
@@ -282,7 +285,7 @@ fn configured_string(key: &str, env_key: &str, config: Option<&toml::Value>) -> 
 }
 
 pub fn configured_engine() -> Engine {
-    configured_engine_id(configured_string("engine", "DOXA_ENGINE", config().as_ref()).as_deref())
+    configured_engine_id(configured_string("engine", "DOXA_ENGINE", config().ok().flatten().as_ref()).as_deref())
 }
 fn configured_engine_id(value:Option<&str>) -> Engine {
     match value.map(str::to_ascii_lowercase).as_deref() {
@@ -296,8 +299,9 @@ fn configured_engine_id(value:Option<&str>) -> Engine {
 /// Routing is enabled only by a named, owner-private config. No default file
 /// or model shortlist is invented when a router session is requested.
 pub fn router_config_path(explicit: Option<&Path>) -> io::Result<PathBuf> {
+    let config=config()?;
     let path=explicit.map(Path::to_path_buf).or_else(||
-        configured_string("router_config","DOXA_ROUTER_CONFIG",config().as_ref()).map(PathBuf::from))
+        configured_string("router_config","DOXA_ROUTER_CONFIG",config.as_ref()).map(PathBuf::from))
         .ok_or_else(||invalid("router needs --router-config PATH or an explicit router_config setting"))?;
     if !path.is_absolute() {return Err(invalid("router config path must be absolute"));}
     Ok(path)
@@ -305,7 +309,7 @@ pub fn router_config_path(explicit: Option<&Path>) -> io::Result<PathBuf> {
 
 pub fn router_config(explicit: Option<&Path>) -> io::Result<(PathBuf,doxa_router::Config)> {
     let path=router_config_path(explicit)?;
-    let model=configured_string("router_model","DOXA_ROUTER_MODEL",config().as_ref());
+    let model=configured_string("router_model","DOXA_ROUTER_MODEL",config()?.as_ref());
     let config=doxa_router::Config::load_with_model(&path,model.as_deref()).map_err(|_|invalid("router config is missing, unsafe, or invalid"))?;
     Ok((path,config))
 }
@@ -452,16 +456,32 @@ pub(crate) fn spawn_migrated(options:&LaunchOptions,record:&serde_json::Value)->
     spawn_inner(options,Some(runtime),&environment,Some(record))
 }
 
+/// The saved effort is one wish for every engine, --effort is an order. A level
+/// that an engine does not know is left out instead of stopping the session.
 fn spawn_inner(options: &LaunchOptions, fleet_runtime: Option<&Path>, environment: &[(&str, String)], migration:Option<&serde_json::Value>) -> io::Result<Session> {
+    let mut wished = options.clone();
+    if options.effort.is_none() && options.resume.is_none() && !matches!(options.engine,Engine::Fixture|Engine::Router) {
+        wished.effort = configured_string("effort", "DOXA_EFFORT", config()?.as_ref());
+    }
+    if wished.effort == options.effort || matches!(options.engine, Engine::DeepSeek | Engine::Glm) && vendor_effort(&wished).is_err() {
+        return spawn_exact(options, fleet_runtime, environment, migration);
+    }
+    match spawn_exact(&wished, fleet_runtime, environment, migration) {
+        // Only the daemon learns the levels of the account's Codex or Antigravity models.
+        Err(error) if matches!(options.engine, Engine::Codex | Engine::Antigravity)
+            && ["Effort is not supported", "model or effort"].iter().any(|refusal| error.to_string().contains(refusal)) =>
+            spawn_exact(options, fleet_runtime, environment, migration),
+        result => result,
+    }
+}
+
+fn spawn_exact(options: &LaunchOptions, fleet_runtime: Option<&Path>, environment: &[(&str, String)], migration:Option<&serde_json::Value>) -> io::Result<Session> {
     let startup_seconds = if options.engine == Engine::Claude {
         doxa_state::claude_startup_seconds(env::var("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT").ok().as_deref())
             .map_err(invalid)?.1
     } else if options.engine == Engine::Antigravity { 45 } else { 10 };
-    let cfg = config();
+    let cfg = config()?;
     let mut effective = options.clone();
-    if effective.resume.is_none() && !matches!(effective.engine,Engine::Fixture|Engine::Router) && effective.effort.is_none() {
-        effective.effort = configured_string("effort", "DOXA_EFFORT", cfg.as_ref());
-    }
     if effective.engine == Engine::Antigravity {
         if !cfg!(target_os = "linux") || fleet_runtime.is_some()
             || effective.isolation.is_some_and(doxa_isolation::Profile::docker)
@@ -961,12 +981,12 @@ mod tests {
         assert_eq!(config_at(&path).unwrap()["engine"].as_str(), Some("codex"));
 
         fs::File::create(&path).unwrap().set_len(doxa_state::MAX_CONFIG_BYTES + 1).unwrap();
-        assert!(config_at(&path).is_none());
+        assert!(config_at(&path).is_err());
 
         fs::remove_file(&path).unwrap();
         let name = CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        assert!(config_at(&path).is_none());
+        assert!(config_at(&path).is_err());
     }
     #[test]
     fn installed_provider_prefers_immutable_pointer_and_refuses_broken_pointer() {

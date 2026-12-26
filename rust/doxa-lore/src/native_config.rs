@@ -20,7 +20,8 @@ pub(crate) fn carrier_root() -> Result<Option<PathBuf>, LoreError> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|value| PathBuf::from(value).join(".doxa")))
         .ok_or(LoreError::Unavailable)?;
-    let table = doxa_state::load_config(&home.join("config.toml"));
+    // Without lore_root this would open another store than the one chosen.
+    let table = doxa_state::load_config_checked(&home.join("config.toml")).map_err(LoreError::Io)?;
     let Some(root) = table
         .get("lore_root")
         .and_then(|value| value.as_str())
@@ -182,6 +183,14 @@ mod tests {
                 );
             }
         }
+        // The chosen root is in a file that cannot be read safely.
+        fs::rename(doxa.join("config.toml"), root.path().join("dotfiles.toml")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("dotfiles.toml"), doxa.join("config.toml")).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "native_config::tests::configuration_probe", "--nocapture"])
+            .env_clear().env("HOME", &home).env("DOXA_HOME", &doxa).env("DOXA_CONFIG_PROBE", "linked-config");
+        assert!(child.status().unwrap().success(), "a linked config opened another store");
     }
 
     #[test]
@@ -193,6 +202,10 @@ mod tests {
         if mode.starts_with("review-") {
             assert_eq!(review_disabled().unwrap(), mode != "review-empty-override");
             assert_eq!(before, std::env::vars_os().collect::<Vec<_>>());
+            return;
+        }
+        if mode == "linked-config" {
+            assert!(carrier_root().unwrap_err().to_string().contains("symbolic link"));
             return;
         }
         if mode == "explicit-empty-cap" {

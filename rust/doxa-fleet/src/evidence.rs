@@ -120,6 +120,12 @@ pub fn issue(context: &Context, kind: &str, payload: Value) -> io::Result<(Strin
 }
 
 fn valid_digest(value: &str) -> bool { value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) }
+/// Both forms a Docker policy accepts: a registry digest, or the content ID of
+/// an image that was built locally and never pushed.
+fn pinned_image(value: &str) -> bool {
+    value.strip_prefix("sha256:").or_else(|| value.split_once("@sha256:").filter(|(name, _)| !name.is_empty()).map(|(_, digest)| digest))
+        .is_some_and(valid_digest)
+}
 fn binding_matches(binding: &Binding, context: &Context, assignment: &Assignment) -> bool {
     binding.fleet_id == context.charter.fleet_id && binding.charter_sha256 == context.charter_sha256
         && binding.assignment_id == assignment.id && binding.session_id == assignment.session_id
@@ -155,7 +161,7 @@ pub fn recorded_test(context: &Context, id: &str, value: &Value) -> io::Result<O
     if !binding_matches(&test.binding, context, assignment)
         || context.charter.test_recipe.as_ref().is_none_or(|recipe| hash(recipe).ok().as_deref() != Some(test.recipe_sha256.as_str()))
         || test.duration_ms > 300_000 || test.output_bytes > MAX_OUTPUT
-        || !valid_digest(&test.output_sha256) || !test.runner_image.contains("@sha256:") {
+        || !valid_digest(&test.output_sha256) || !pinned_image(&test.runner_image) {
         return Err(invalid("recorded host test receipt has wrong scope or bounds"));
     }
     Ok(Some(test))
@@ -195,7 +201,7 @@ fn receipt_pair(context: &Context, state: &State, from_session: &str, artifact_r
                 if !binding_matches(&item.binding, context, assignment) || !item.passed || item.exit_code != 0
                     || item.recipe_sha256 != hash(recipe)? || !valid_digest(&item.output_sha256)
                     || item.output_bytes > MAX_OUTPUT || item.duration_ms > 300_000
-                    || !item.runner_image.contains("@sha256:") {
+                    || !pinned_image(&item.runner_image) {
                     return Err(invalid("host test receipt is not a passing bounded run"));
                 }
                 test = Some(item);
@@ -270,5 +276,27 @@ mod tests {
         state.artifacts.insert(foreign_id.clone(),foreign_value);
         message.artifact_refs=vec![diff_id,foreign_id];
         assert!(validate_receipts(&context,&state,&message).is_err(),"worker cannot reuse another assignment's result");
+    }
+    #[test]
+    fn receipts_accept_every_pinned_image_a_docker_policy_accepts() {
+        let root=tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(),fs::Permissions::from_mode(0o700)).unwrap();
+        let recipe=TestRecipe{argv:vec!["/usr/bin/true".into()],cwd_relative:String::new(),timeout_s:5};
+        let charter=Charter{version:1,fleet_id:"run".into(),task:"Task".into(),repo:"/repo".into(),allowed_paths:vec!["src".into()],required_evidence:vec![],worker_limit:1,run_budget_usd:Some(1.0),deadline:0,human_actions:vec![],test_recipe:Some(recipe.clone())};
+        let context=Context{charter_sha256:hash(&charter).unwrap(),charter,assignments:vec![
+            Assignment{id:"a-id".into(),session_id:"a".into(),pid:1,role:"worker".into(),task:"task".into(),cwd:"/repo-a".into(),base_commit:Some("a".repeat(40)),allowed_paths:vec![],depends_on:vec![]}
+        ],review:ReviewConfig::default(),state_path:root.path().join("guard-state.json")};
+        create_key(&context).unwrap();
+        let binding=Binding{fleet_id:"run".into(),charter_sha256:context.charter_sha256.clone(),assignment_id:"a-id".into(),session_id:"a".into(),base_commit:"a".repeat(40),snapshot_sha256:"b".repeat(64)};
+        let digest="c".repeat(64);
+        // A locally built image has no registry digest, only its content ID.
+        for (image,pinned) in [(format!("sha256:{digest}"),true),(format!("registry.example/worker@sha256:{digest}"),true),
+            ("worker:latest".into(),false),("sha256:abc".into(),false),(format!("@sha256:{digest}"),false),(digest.clone(),false)] {
+            let (diff_id,diff)=issue(&context,"git_diff",serde_json::to_value(DiffEvidence{binding:binding.clone(),changed_paths:vec!["src/lib.rs".into()]}).unwrap()).unwrap();
+            let (test_id,test)=issue(&context,"test_result",serde_json::to_value(TestEvidence{binding:binding.clone(),recipe_sha256:hash(&recipe).unwrap(),runner_image:image.clone(),exit_code:0,passed:true,duration_ms:100,output_sha256:"d".repeat(64),output_bytes:0}).unwrap()).unwrap();
+            let mut state=State::default();state.artifacts.insert(diff_id.clone(),diff);state.artifacts.insert(test_id.clone(),test.clone());
+            assert_eq!(recorded_completion_receipts(&context,&state,"a",&[diff_id,test_id.clone()]).is_ok(),pinned,"completion: {image}");
+            assert_eq!(recorded_test(&context,&test_id,&test).is_ok(),pinned,"debrief: {image}");
+        }
     }
 }

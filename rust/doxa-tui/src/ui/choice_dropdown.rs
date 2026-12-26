@@ -390,6 +390,17 @@ mod tests {
     }
 
     #[test]
+    fn the_antigravity_form_leaves_the_saved_effort_to_the_launch() {
+        let mut app = vendor_app();
+        let form = app.new_session.as_mut().unwrap();
+        form.engine = launch::Engine::Antigravity;
+        form.effort = Some("max".into());
+        form.field = form.field_count() - 1;
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.pending_launches[0].0.effort, None, "an explicit level would be strict");
+    }
+
+    #[test]
     fn every_settings_choice_is_staged_and_environment_rows_stay_read_only() {
         for (index, setting) in settings::SETTINGS.iter().enumerate().filter(|(_, setting)| setting.kind == settings::Kind::Choice) {
             let mut app = settings_app();

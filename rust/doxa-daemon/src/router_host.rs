@@ -18,6 +18,7 @@ fn vendor(provider: Provider) -> Vendor {
     match provider { Provider::Deepseek => Vendor::DeepSeek, Provider::Glm => Vendor::Glm,
         Provider::Claude | Provider::Codex => unreachable!("CLI targets do not use API transport") }
 }
+const SPEND_UNKNOWN: &str = "The cost of a Router request is unknown or above its reservation, so the spending limit holds back further work. Enter /usage accept to go on. What was reserved or reported stays counted";
 fn priced(input: u64, output: u64, candidate: &Candidate) -> Option<u64> {
     if candidate.billing != Billing::Api { return None; }
     let cost = (input as u128).checked_mul(candidate.input_usd_micros_per_million as u128)?
@@ -128,9 +129,34 @@ impl State {
     fn unknown(&self) -> bool {
         self.incomplete || self.pending_compaction.is_some() || self.pending_cli.is_some() || self.router.accounting_unknown || self.worker.accounting_unknown
     }
+    /// While nothing runs, a retained reservation belongs to a request that never
+    /// reported its usage. It is an upper bound and counts as spent.
     fn estimated_spent(&self) -> Option<u64> {
         if self.unknown() { return None; }
-        self.router.actual_usd_micros.checked_add(self.worker.estimated_actual_usd_micros)
+        self.router.actual_usd_micros.checked_add(self.worker.estimated_actual_usd_micros)?
+            .checked_add(self.worker.retained_reservation_usd_micros)
+    }
+    /// An API request has ended. Without a complete report of its usage the
+    /// reservation stays counted. Usage above it counts as well, but shows that
+    /// the reviewed bound is wrong, which the user has to accept.
+    fn settle_api(&mut self, reserve: u64, charge: Option<(u64, u64, u64)>) {
+        self.pending_compaction = None; self.incomplete = false;
+        let Some((input, output, cost)) = charge else { return; };
+        let worker = &mut self.worker;
+        worker.input_tokens = worker.input_tokens.saturating_add(input);
+        worker.output_tokens = worker.output_tokens.saturating_add(output);
+        worker.estimated_actual_usd_micros = worker.estimated_actual_usd_micros.saturating_add(cost);
+        worker.retained_reservation_usd_micros -= reserve;
+        worker.accounting_unknown |= cost > reserve;
+    }
+    /// Go on although a cost is missing, as after a crash. Every reservation stays counted.
+    fn accept_unknown(&mut self) {
+        if self.router.accounting_unknown || self.router.calls != self.router.last_settled_call {
+            self.router.actual_usd_micros = self.router.held_usd_micros();
+        }
+        self.router.last_settled_call = self.router.calls;
+        self.router.accounting_unknown = false; self.worker.accounting_unknown = false;
+        self.pending_compaction = None; self.pending_cli = None; self.incomplete = false;
     }
 }
 
@@ -296,8 +322,8 @@ impl RouterHost {
     }
     fn migration_checkpoint(&self)->Result<Value,String> {
         let Ok(_turn)=self.turn_lock.try_lock() else {return Err("Router migration requires an idle turn boundary".into());};
-        let state=self.state.lock().unwrap();
-        if state.unknown() || self.active.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire) {return Err("Router migration requires complete verified accounting".into());}
+        let mut state=self.state.lock().unwrap();
+        if self.spend_unknown(&mut state) || self.active.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire) {return Err("Router migration requires complete verified accounting".into());}
         Self::validate_allocations(&state,&self.config,self.ceiling_micros)?;
         let parent_allowance=if let Some(inherited)=&state.inherited {
             let id=state.identity["session_id"].as_str().ok_or("Router migration session identity unavailable")?;
@@ -322,6 +348,15 @@ impl RouterHost {
             return Err("Router accounting could not be persisted; further work withheld".into());
         }
         Ok(())
+    }
+    /// Whether a missing cost holds the session back. Only a ceiling needs that.
+    /// Call it between requests: whatever is still open then has no owner left.
+    fn spend_unknown(&self, state: &mut State) -> bool {
+        if self.ceiling_micros.is_none() && state.unknown() {
+            state.accept_unknown();
+            let _ = self.save(state);
+        }
+        state.unknown()
     }
     fn inheritance(cwd:&Path,id:&str,parent:&str,config:&Config,ceiling:Option<u64>) -> Result<Allocation,String> {
         Self::inheritance_checkpoint(cwd,id,parent,config,ceiling).map(|(allocation,_)|allocation)
@@ -362,8 +397,9 @@ impl RouterHost {
                 || row.model!="auto" && config.candidate(&row.model).is_none()
         }) { return Err("Router child allowance identity is invalid".into()); }
         let (calls,spend)=Self::routing_limits(state,config).ok_or("Router delegated routing allowance overflow")?;
+        // Without children, more than the ceiling only means that it is used up.
         if state.router.calls>calls || state.router.held_usd_micros()>spend
-            || ceiling.is_some_and(|ceiling|state.held().is_none_or(|held|held>ceiling)) {
+            || !state.allocations.is_empty() && ceiling.is_some_and(|ceiling|state.held().is_none_or(|held|held>ceiling)) {
             return Err("Router delegated allowance exceeds its durable ceiling".into());
         }
         Ok(())
@@ -470,12 +506,12 @@ impl RouterHost {
     }
 
     fn compact(&self, automatic:bool, emit: &mut dyn FnMut(Value)) -> Result<(), String> {
-        if self.inner.lore_enabled() != Some(true) || doxa_lore::review_disabled().unwrap_or(true) {
+        if self.inner.lore_enabled() == Some(true) && doxa_lore::review_disabled().unwrap_or(true) {
             return Err("LORE review is disabled; router managed compaction blocked".into());
         }
         let (held, target_id) = {
-            let state = self.state.lock().unwrap();
-            if state.unknown() { return Err("Router accounting is incomplete or unknown; compaction withheld without replay".into()); }
+            let mut state = self.state.lock().unwrap();
+            if self.spend_unknown(&mut state) { return Err(SPEND_UNKNOWN.into()); }
             if state.receipts.len() >= 1024 { return Err("Router receipt capacity reached; compaction withheld".into()); }
             let last = state.selection.as_ref().map(|selection|selection["target_id"].as_str()
                 .filter(|id|self.config.candidate(id).is_some()).ok_or("Recorded compaction target is invalid")).transpose()?;
@@ -529,7 +565,7 @@ impl RouterHost {
             }
             let metadata = json!({"target_id":candidate.id,"engine":vendor(candidate.provider).engine_id(),"automatic":automatic,
                 "model":candidate.model,"effort":candidate.effort,
-                "reviewed":event["type"] == "compaction_done" || event["data"]["reviewed"] == true,
+                "reviewed":event["data"]["reviewed"] == true,
                 "original_messages":event["data"]["original_messages"].as_u64().unwrap_or(0)});
             if matches!(event["type"].as_str(),Some("turn_started" | "compaction_done")) {
                 event["data"]["compaction"] = metadata.clone();
@@ -550,19 +586,9 @@ impl RouterHost {
                     }
                     if !state.unknown() { cost = Some(0); }
                 } else if admitted.load(Ordering::Acquire) {
-                    if let Some((input,output,charge)) = usage.and_then(|(input,output)|priced(input,output,candidate)
-                        .filter(|charge|*charge <= reserve).map(|charge|(input,output,charge))) {
-                        if let Some((inputs,outputs,charges)) = state.worker.input_tokens.checked_add(input)
-                            .zip(state.worker.output_tokens.checked_add(output))
-                            .zip(state.worker.estimated_actual_usd_micros.checked_add(charge)).map(|((i,o),c)|(i,o,c)) {
-                            state.worker.input_tokens = inputs; state.worker.output_tokens = outputs;
-                            state.worker.estimated_actual_usd_micros = charges;
-                            state.worker.retained_reservation_usd_micros -= reserve;
-                            state.pending_compaction = None;
-                            state.incomplete = false;
-                            cost = Some(charge);
-                        } else { state.worker.accounting_unknown = true; }
-                    } else { state.worker.accounting_unknown = true; }
+                    let charge = usage.and_then(|(input,output)|priced(input,output,candidate).map(|cost|(input,output,cost)));
+                    state.settle_api(reserve, charge);
+                    cost = charge.map(|(_,_,cost)|cost);
                 } else { state.worker.accounting_unknown = true; state.incomplete = true; }
                 state.compaction = Some(metadata.clone());
                 let receipt = json!({"operation":"compact","automatic":automatic,"operation_id":state.receipts.len()+1,"turn":state.turn,
@@ -571,7 +597,7 @@ impl RouterHost {
                     "source":pending.as_ref().map(|pending|&pending["source"]),
                     "worker_usage":usage.map(|(input,output)|json!({"input_tokens":input,"output_tokens":output})),
                     "worker_reservation_usd_micros":if admitted.load(Ordering::Acquire){reserve}else{0},
-                    "is_error":event["data"]["is_error"],"complete":!state.unknown()});
+                    "is_error":event["data"]["is_error"],"complete":cost.is_some() && !state.unknown()});
                 state.receipts.push(receipt);
                 let _ = self.save(&mut state);
                 event["data"]["engine"] = json!(vendor(candidate.provider).engine_id());
@@ -593,7 +619,7 @@ impl RouterHost {
             emit(event);
         });
         if !completed && admitted.load(Ordering::Acquire) {
-            let mut state = self.state.lock().unwrap(); state.worker.accounting_unknown = true;
+            let mut state = self.state.lock().unwrap(); state.settle_api(reserve, None);
             self.save(&mut state)?;
         }
         Ok(())
@@ -692,22 +718,22 @@ impl RouterHost {
         let committed=usage.is_some() && self.inner.commit_cli_turn(text,&output,&source_hash,selection,peer_origin).is_ok();
         let mut state=self.state.lock().unwrap();
         let pending=state.pending_cli.clone();
-        if committed {
-            let (input,output)=usage.unwrap();
-            if let Some((inputs,outputs,turns))=state.worker.input_tokens.checked_add(input)
-                .zip(state.worker.output_tokens.checked_add(output)).zip(state.worker.cli_turns.checked_add(1)).map(|((i,o),t)|(i,o,t)) {
-                state.worker.input_tokens=inputs;state.worker.output_tokens=outputs;state.worker.cli_turns=turns;
-                state.pending_cli=None;state.incomplete=false;
-            } else {state.worker.accounting_unknown=true;}
-        } else {state.worker.accounting_unknown=true;}
-        let complete=!state.unknown();
+        // Its account pays a CLI worker, outside the tracked allowance. No
+        // reservation is open, so a turn that failed leaves nothing to settle.
+        state.pending_cli=None;state.incomplete=false;
+        if let Some((input,output))=usage.filter(|_|committed) {
+            state.worker.input_tokens=state.worker.input_tokens.saturating_add(input);
+            state.worker.output_tokens=state.worker.output_tokens.saturating_add(output);
+            state.worker.cli_turns=state.worker.cli_turns.saturating_add(1);
+        }
+        let complete=committed && !state.unknown();
         let receipt=json!({"turn":state.turn,"selection":selection,"router":outcome,"worker":pending,
             "worker_usage":usage.map(|(input,output)|json!({"input_tokens":input,"output_tokens":output})),
             "worker_charge_usd":null,"complete":complete});
         state.receipts.push(receipt);
         let saved=self.save(&mut state).is_ok();
         if !complete || !saved { event["data"]["is_error"]=json!(true);
-            event["data"]["error"]=json!("CLI worker usage, model, source or durable completion is unverified; further work withheld without replay"); }
+            event["data"]["error"]=json!("The CLI worker did not finish this turn verifiably, so it is not part of this conversation. Its tools may already have made changes"); }
         event["data"]["engine"]=json!(candidate.provider.engine_id());
         event["data"]["routing"]=selection.clone();
         event["data"]["prompt_tokens"]=json!(usage.map(|(input,_)|input));
@@ -753,8 +779,8 @@ impl RouterHost {
         }
         if self.inner.resume_context_pending() {
             let target = {
-                let state = self.state.lock().unwrap();
-                if state.unknown() { return Err("Router accounting is incomplete or unknown; continuation withheld".into()); }
+                let mut state = self.state.lock().unwrap();
+                if self.spend_unknown(&mut state) { return Err(SPEND_UNKNOWN.into()); }
                 state.pinned.clone().or_else(||state.selection.as_ref().and_then(|row|row["target_id"].as_str().map(str::to_owned)))
                     .unwrap_or_else(||self.config.fallback_id.clone())
             };
@@ -766,8 +792,8 @@ impl RouterHost {
         let mut view = self.inner.routing_view(text, self.config.max_input_bytes / 2)?;
         if let Some(percent) = self.config.auto_compact_percent {
             let target = {
-                let state = self.state.lock().unwrap();
-                if state.unknown() { return Err("Router accounting is incomplete or unknown; automatic compaction withheld".into()); }
+                let mut state = self.state.lock().unwrap();
+                if self.spend_unknown(&mut state) { return Err(SPEND_UNKNOWN.into()); }
                 state.pinned.clone().or_else(|| state.selection.as_ref().and_then(|row|row["target_id"].as_str().map(str::to_owned)))
                     .unwrap_or_else(||self.config.fallback_id.clone())
             };
@@ -794,10 +820,11 @@ impl RouterHost {
                 view = self.inner.routing_view(text, self.config.max_input_bytes / 2)?;
             }
         }
+        self.inner.answer_room(text)?;
         let (summary, input_tokens, tools, assistant) = view;
         let (held, pinned) = {
-            let state = self.state.lock().unwrap();
-            if state.unknown() { return Err("Router accounting is incomplete or unknown; further turns withheld without replay".into()); }
+            let mut state = self.state.lock().unwrap();
+            if self.spend_unknown(&mut state) { return Err(SPEND_UNKNOWN.into()); }
             if state.receipts.len() >= 1024 { return Err("Router receipt capacity reached; further turns withheld".into()); }
             (state.held().ok_or("Router aggregate allowance overflow")?, state.pinned.clone())
         };
@@ -834,7 +861,7 @@ impl RouterHost {
             self.save(&mut state)?;
             reservation
         };
-        let outcome = if reservation.is_some() {
+        let mut outcome = if reservation.is_some() {
             #[cfg(feature = "local-test-server")]
             { if let Some(endpoint) = &self.jev_endpoint {
                 doxa_router::call_at(&turn_config, &prepared, key.as_deref().unwrap(), &self.cancel, endpoint)
@@ -847,6 +874,9 @@ impl RouterHost {
         {
             let mut state = self.state.lock().unwrap();
             if let Some(reservation) = &reservation {
+                // A late, cancelled or failed answer does not say what it cost.
+                // The reservation is an upper bound: count it, never ask again.
+                if outcome.attempted { outcome.router_cost_usd_micros.get_or_insert(reservation.usd_micros); }
                 doxa_router::settle(&mut state.router, reservation, &outcome).map_err(|_| "Router settlement is incomplete")?;
             }
             self.save(&mut state)?;
@@ -856,7 +886,11 @@ impl RouterHost {
                 if !state.router.accounting_unknown { state.incomplete = false; self.save(&mut state)?; }
                 return Err("Router turn cancelled; admitted reservations retained".into());
             }
-            if state.router.accounting_unknown { return Err("Decision service usage is unknown; worker execution withheld".into()); }
+            // It cost more than reserved. Without a ceiling that breaks nothing.
+            if state.router.accounting_unknown {
+                if self.ceiling_micros.is_some() { return Err(SPEND_UNKNOWN.into()); }
+                state.router.accounting_unknown = false;
+            }
         }
         let candidate = turn_config.candidate(&outcome.candidate_id)
             .filter(|candidate| prepared.eligible_ids.contains(&candidate.id)).ok_or("Router selected an ineligible target")?;
@@ -915,21 +949,10 @@ impl RouterHost {
                 let data = &event["data"];
                 let usage = (data["is_error"] == false && data["usage_complete"] == true && data["model_consistent"] == true
                     && data["model"] == candidate.model).then(|| data["prompt_tokens"].as_u64().zip(data["completion_tokens"].as_u64())).flatten();
-                if let Some((input, output)) = usage {
-                    if let Some(cost) = priced(input, output, candidate).filter(|cost| *cost <= reserve) {
-                        if let Some((inputs, outputs, costs)) = state.worker.input_tokens.checked_add(input)
-                            .zip(state.worker.output_tokens.checked_add(output))
-                            .zip(state.worker.estimated_actual_usd_micros.checked_add(cost)).map(|((i,o),c)|(i,o,c)) {
-                            state.worker.input_tokens = inputs; state.worker.output_tokens = outputs;
-                            state.worker.estimated_actual_usd_micros = costs;
-                            state.worker.retained_reservation_usd_micros -= reserve;
-                            state.incomplete = false;
-                        } else { state.worker.accounting_unknown = true; }
-                    } else { state.worker.accounting_unknown = true; }
-                } else { state.worker.accounting_unknown = true; }
+                state.settle_api(reserve, usage.and_then(|(input,output)|priced(input,output,candidate).map(|cost|(input,output,cost))));
                 let receipt = json!({"turn":state.turn,"selection":state.selection,"router":outcome,
                     "worker_usage":usage.map(|(input,output)|json!({"input_tokens":input,"output_tokens":output})),
-                    "worker_reservation_usd_micros":reserve,"failure_category":data["failure_category"],"complete":!state.unknown()});
+                    "worker_reservation_usd_micros":reserve,"failure_category":data["failure_category"],"complete":usage.is_some() && !state.unknown()});
                 state.receipts.push(receipt);
                 if self.save(&mut state).is_err() { event["data"]["accounting_unknown"] = json!(true); }
                 event["data"]["engine"] = json!(vendor(candidate.provider).engine_id());
@@ -954,7 +977,7 @@ impl RouterHost {
             emit(event);
         });
         if completed.is_none() {
-            let mut state = self.state.lock().unwrap(); state.worker.accounting_unknown = true; self.save(&mut state)?;
+            let mut state = self.state.lock().unwrap(); state.settle_api(reserve, None); self.save(&mut state)?;
         }
         Ok(())
     }
@@ -1011,8 +1034,16 @@ impl Host for RouterHost {
                 let Ok(_turn)=self.turn_lock.try_lock() else {return Err("Router permission changes require idle workers".into());};
                 if !self.config.candidates.iter().any(|row|row.provider.is_cli()) {return Err("No configured CLI permission surface".into());}
                 let mode=params["mode"].as_str().filter(|mode|matches!(*mode,"default"|"auto")).ok_or("Router permission mode must be default or auto")?;
-                let mut state=self.state.lock().unwrap();if state.unknown(){return Err("Router accounting incomplete; permission withheld".into());}
+                let mut state=self.state.lock().unwrap();if self.spend_unknown(&mut state){return Err(SPEND_UNKNOWN.into());}
                 state.permission=mode.into();self.save(&mut state)?;Ok(json!({"mode":mode,"verified":true}))
+            }
+            "accept_unknown_spend" => {
+                let Ok(_turn) = self.turn_lock.try_lock() else { return Err("Wait until the current turn has ended".into()); };
+                let mut state = self.state.lock().unwrap();
+                if !state.unknown() { return Err("No cost is missing in this session".into()); }
+                state.accept_unknown(); self.save(&mut state)?;
+                Ok(json!({"spent_usd":state.held().map(|sum|sum as f64/1_000_000.0),
+                    "ceiling_usd":self.ceiling_micros.map(|sum|sum as f64/1_000_000.0)}))
             }
             "stop" => { self.shutdown(); Ok(json!({})) }
             "list_models" => Ok(json!({"models":std::iter::once("auto").chain(self.config.candidates.iter().map(|row|row.id.as_str())).collect::<Vec<_>>(),
@@ -1023,7 +1054,7 @@ impl Host for RouterHost {
                 let model = params["model"].as_str().ok_or("Routing target ID required")?;
                 if model != "auto" && self.config.candidate(model).is_none() { return Err("Unknown configured routing target".into()); }
                 let mut state = self.state.lock().unwrap();
-                if state.unknown() { return Err("Router accounting is incomplete; settings withheld".into()); }
+                if self.spend_unknown(&mut state) { return Err(SPEND_UNKNOWN.into()); }
                 state.pinned = (model != "auto").then(|| model.to_owned()); self.save(&mut state)?;
                 Ok(json!({"model":model,"effort":null}))
             }

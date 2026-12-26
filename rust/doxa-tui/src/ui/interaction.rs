@@ -506,6 +506,7 @@ impl App {
         }
         if let Some(index) = self.active_request_index().filter(|&index| {
             self.input_requests[index].freeform() && !self.input_requests[index].sending
+                && !self.draft_first(&self.input_requests[index])
         }) {
             let clean: String = text.chars().filter(|c| !unsafe_input_char(*c)).collect();
             let request = &mut self.input_requests[index];
@@ -536,27 +537,8 @@ impl App {
             }
             return true;
         }
-        if self.focus != Focus::Prompt
-            || self.active_request_index().is_some()
-            || self.stop_confirmation.is_some()
-            || self.delete_confirmation.is_some()
-            || self.lore_picker.is_some()
-            || self.settings_menu.is_some()
-            || self.new_session.is_some()
-            || self.repo_picker.is_some()
-            || self.model_picker.is_some()
-            || self.effort_picker.is_some()
-            || self.permission_picker.is_some()
-            || self.engine_picker
-            || self.action_menu
-            || self.history_modal
-            || self.task_picker.is_some()
-            || self.queue_picker.is_some()
-            || self.attach_picker.is_some()
-            || self.branch_picker.is_some()
-            || self.diff_modal
-            || self.map_modal
-            || self.tool_modal
+        if !self.prompt_has_keyboard()
+            || self.active_request_index().is_some_and(|index| !self.draft_first(&self.input_requests[index]))
         {
             return false;
         }
@@ -594,6 +576,30 @@ impl App {
             self.notice = "Prompt input limit reached · paste truncated".into();
         }
         !clean.is_empty() || truncated
+    }
+
+    /// No picker or dialog covers the prompt. A waiting request is separate.
+    fn prompt_has_keyboard(&self) -> bool {
+        self.focus == Focus::Prompt
+            && self.stop_confirmation.is_none()
+            && self.delete_confirmation.is_none()
+            && self.lore_picker.is_none()
+            && self.settings_menu.is_none()
+            && self.new_session.is_none()
+            && self.repo_picker.is_none()
+            && self.model_picker.is_none()
+            && self.effort_picker.is_none()
+            && self.permission_picker.is_none()
+            && !self.engine_picker
+            && !self.action_menu
+            && !self.history_modal
+            && self.task_picker.is_none()
+            && self.queue_picker.is_none()
+            && self.attach_picker.is_none()
+            && self.branch_picker.is_none()
+            && !self.diff_modal
+            && !self.map_modal
+            && !self.tool_modal
     }
 
     pub(super) fn append_reject_reason(&mut self, ch: char) {
@@ -651,6 +657,7 @@ impl App {
 
     pub(super) fn key(&mut self, key: KeyEvent) -> bool {
         use crate::keybindings::Action as KeyAction;
+        let last_key = self.last_key.replace(Instant::now());
         if self.attachment_picker.is_some(){return self.attachment_key(key);}
         if key.code==KeyCode::Char('a')&&key.modifiers.contains(KeyModifiers::ALT)&&!self.link_interaction_blocked(){self.open_attachments();return true;}
         if self.rename_draft_backup.is_some() && self.focus == Focus::Prompt {
@@ -807,14 +814,13 @@ impl App {
             if let Some(info) = &mut self.chip_info { info.lines = menu.lines(usize::from(self.size.width)); }
             return true;
         }
-        if self.active_request_index().is_some() {
-            self.choice_dropdown = None;
-            if self.navigation_key(key) { return true; }
-            return self.request_key(key);
-        }
         if self.stop_confirmation.is_some() {
             self.choice_dropdown = None;
             return self.stop_confirmation_key(key);
+        }
+        if let Some(index) = self.active_request_index() {
+            self.choice_dropdown = None;
+            if self.navigation_key(key) || self.waiting_request_key(index, key, last_key) { return true; }
         }
         if self.choice_dropdown.is_some() { return self.choice_dropdown_key(key); }
         if self.chip_info.is_some() {
@@ -1734,6 +1740,7 @@ impl App {
             return;
         }
         self.stop_confirmation = Some(id.to_owned());
+        self.stop_from_key = false;
         self.drag = None;
     }
 
@@ -1745,6 +1752,10 @@ impl App {
                     && self.stop_confirmation_fits() =>
             {
                 let id = self.stop_confirmation.take().unwrap();
+                if self.stop_from_key {
+                    self.local_sessions_stop(crate::sessions::Action::Kill(id));
+                    return true;
+                }
                 self.pending_stops.push(id.clone());
                 self.notice = format!("Requesting stop · {}", safe_label(&id));
             }
@@ -1763,6 +1774,96 @@ impl App {
         self.input_requests.iter().position(|r| r.session_id == id)
     }
 
+    /// The prompt keeps the keyboard while it holds an unfinished draft, until
+    /// the user goes into the request with Tab or a click.
+    pub(super) fn draft_first(&self, request: &super::InputRequest) -> bool {
+        !request.entered.get() && self.has_draft()
+    }
+
+    fn has_draft(&self) -> bool {
+        !self.input.is_empty() || self.prompt_attachments.get(&self.prompt_owner()).is_some_and(|files| !files.is_empty())
+    }
+
+    /// Called after every paint. A request that left the screen, or that a
+    /// full-screen view covers, has to be read anew.
+    pub(super) fn note_request_in_sight(&self, now: Instant) {
+        let shown = self.active_request_index()
+            .filter(|_| self.request_painted.get() && !self.request_covered());
+        for (index, request) in self.input_requests.iter().enumerate() {
+            if shown == Some(index) {
+                request.shown.set(request.shown.get().or(Some(now)));
+            } else {
+                request.shown.set(None);
+                request.entered.set(false);
+            }
+        }
+    }
+
+    fn request_covered(&self) -> bool { self.map_modal || self.diff_modal || self.tool_modal }
+
+    /// Offer a key to the request in the active pane. False means that the key
+    /// belongs to what the user was typing in before the request opened.
+    fn waiting_request_key(&mut self, index: usize, key: KeyEvent, last_key: Option<Instant>) -> bool {
+        if self.request_covered() { return false; }
+        let now = Instant::now();
+        let request = &self.input_requests[index];
+        let (entered, sending) = (request.entered.get(), request.sending);
+        let draft_first = self.draft_first(request);
+        let early = !request.in_sight(now)
+            || last_key.is_some_and(|last| now.saturating_duration_since(last) < super::REQUEST_PAUSE);
+        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let decides = plain && match key.code {
+            KeyCode::Enter | KeyCode::Esc => true,
+            KeyCode::Char('a' | 'A' | 'd' | 'D' | 'l' | 'L' | '1'..='9') => !request.freeform(),
+            _ => false,
+        };
+        // Scrolling, and moving or typing inside a request the user went into,
+        // decides nothing. Neither counts as typing elsewhere.
+        let ready = matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+            || !draft_first && (!early || entered && !decides);
+        if ready && !sending && self.request_key(key) {
+            self.last_key = last_key;
+            return true;
+        }
+        let tab = plain && matches!(key.code, KeyCode::Tab | KeyCode::BackTab);
+        if tab && !early && !sending && self.has_draft() {
+            self.input_requests[index].entered.set(!entered);
+            self.notice = if entered { "Back in the draft · the request stays open" }
+                else { "In the request · Tab returns to the draft" }.into();
+            return true;
+        }
+        let newline = key.code == KeyCode::Enter && key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+            || key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL);
+        let typing = newline || plain && matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace
+            | KeyCode::Delete | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
+            | KeyCode::Up | KeyCode::Down);
+        if typing && !(entered && decides && (early || sending)) && (early || self.chip_info.is_none() && self.prompt_has_keyboard()) {
+            self.input_requests[index].entered.set(false);
+            return false;
+        }
+        if entered && decides && early {
+            // Pressed again after the pause, the same key answers.
+            self.last_key = last_key;
+        }
+        let shown = self.input_requests[index].shown.get().is_some();
+        if sending { self.notice = "Answer already sent · awaiting resolution".into(); }
+        else if !decides && !tab { return true; }
+        else if !shown { self.notice = "Enlarge the active pane to review and answer the request".into(); }
+        else if draft_first { self.notice = "Unfinished draft · Tab or click the request to answer it".into(); }
+        else if early { self.notice = "The request has just opened · wait a moment, then press the key again".into(); }
+        true
+    }
+
+    /// Tests only: let the pause pass for the request that was painted last.
+    #[doc(hidden)]
+    pub fn pass_request_pause(&mut self) {
+        self.last_key = None;
+        for request in &self.input_requests {
+            request.shown.set(request.shown.get().and_then(|since| since.checked_sub(super::REQUEST_PAUSE)));
+        }
+    }
+
+    /// The key as an answer. False if it means nothing to this request.
     pub(super) fn request_key(&mut self, key: KeyEvent) -> bool {
         let index = self.active_request_index().unwrap();
         if self.input_requests[index].sending {
@@ -1897,7 +1998,7 @@ impl App {
                 KeyCode::Enter if count > 0 || self.input_requests[index].freeform() => {
                     self.choose_question(index)
                 }
-                _ => None,
+                _ => return false,
             }
         } else {
             let choice = match key.code {
@@ -1916,7 +2017,7 @@ impl App {
                 {
                     Some("once")
                 }
-                _ => None,
+                _ => return false,
             };
             match choice {
                 Some("deny") => Some(serde_json::json!({"decision":"deny"})),
@@ -1981,6 +2082,8 @@ impl App {
             request.free_text.clear();
             request.free_cursor = 0;
             request.scroll = 0;
+            // The next question has not been read yet.
+            request.shown.set(None);
             None
         }
     }
@@ -2589,9 +2692,16 @@ impl App {
                     _ => {}
                 }
             }
-            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) && !self.request_covered()
             {
                 if let Some(menu) = self.active_chooser_rect() {
+                    let inside = menu.contains(ratatui::layout::Position::new(mouse.column, mouse.row));
+                    if inside && !self.input_requests[index].sending
+                        && !self.input_requests[index].in_sight(Instant::now()) {
+                        self.notice = "The request has just opened · click again".into();
+                        return true;
+                    }
+                    self.input_requests[index].entered.set(inside);
                     if mouse.column > menu.x && mouse.column < menu.right().saturating_sub(1) {
                         if let Some(option) =
                             input_request_option_at(&self.input_requests[index], menu, mouse.row)
@@ -2601,6 +2711,7 @@ impl App {
                                 .request_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                         }
                     }
+                    if inside { return true; }
                 }
             }
         }

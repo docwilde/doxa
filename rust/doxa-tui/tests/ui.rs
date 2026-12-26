@@ -877,6 +877,13 @@ fn full_prompt_queue_preserves_draft() {
     assert!(app.notice.contains("queue full"));
 }
 
+/// The request was in sight, and the keyboard quiet, for long enough.
+fn read_request(app: &mut App) -> String {
+    let rendered = screen(app, 90, 25);
+    app.pass_request_pause();
+    rendered
+}
+
 #[test]
 fn permission_requires_explicit_allow_and_preserves_prompt_draft() {
     let mut app = App::default();
@@ -894,9 +901,17 @@ fn permission_requires_explicit_allow_and_preserves_prompt_draft() {
     assert!(!rendered.contains('\u{1b}'));
     assert!(rendered.contains("Approve · A"));
     assert!(rendered.contains("unfinished prompt"));
-    app.handle(Event::Paste("aA".into()));
+    // The unfinished prompt keeps the keyboard, and the request says so.
+    assert!(rendered.contains("Tab or click here to answer · unfinished draft"));
+    app.pass_request_pause();
+    app.handle(Event::Paste("aA ".into()));
+    app.handle(key(KeyCode::Char('a'), KeyModifiers::NONE));
     assert!(app.take_answers().is_empty());
-    assert_eq!(app.input, "unfinished prompt");
+    assert_eq!(app.input, "aA aunfinished prompt");
+    app.input = "unfinished prompt".into();
+    read_request(&mut app);
+    app.handle(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(!read_request(&mut app).contains("unfinished draft"));
     app.handle(key(KeyCode::Char('a'), KeyModifiers::NONE));
     assert_eq!(
         app.take_answers(),
@@ -927,6 +942,7 @@ fn permission_enter_selects_action_and_escape_denies() {
         app.handle(Event::Resize(90, 25));
         app.apply_daemon_frame(&json!({"type":"hello", "session_id":"one", "model":"test"}));
         app.apply_daemon_frame(&json!({"type":"event", "session_id":"one", "event":{"type":"needs_input", "data":{"id":"req", "kind":"permission", "tool_name":"Write"}}}));
+        read_request(&mut app);
         for code in keys { app.handle(key(code, KeyModifiers::NONE)); }
         assert_eq!(app.take_answers(), vec![("one".into(), "req".into(), json!({"decision":decision}))]);
         app.handle(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -945,9 +961,10 @@ fn question_steps_and_failed_delivery_allow_retry() {
             {"question":"Size?", "options":[{"label":"Small"},{"label":"Large"}]}
         ]}}}),
     );
+    read_request(&mut app);
     app.handle(key(KeyCode::Char('2'), KeyModifiers::NONE));
     assert!(app.take_answers().is_empty());
-    assert!(screen(&app, 90, 25).contains("Size?"));
+    assert!(read_request(&mut app).contains("Size?"));
     app.handle(key(KeyCode::Char('1'), KeyModifiers::NONE));
     assert_eq!(
         app.take_answers(),
@@ -973,7 +990,7 @@ fn question_steps_and_failed_delivery_allow_retry() {
         "uncertain":true, "message":"timeout"}),
     );
     assert!(!app.input_requests[0].sending);
-    assert!(screen(&app, 90, 25).contains("Size?"));
+    assert!(read_request(&mut app).contains("Size?"));
     app.handle(key(KeyCode::Char('2'), KeyModifiers::NONE));
     assert_eq!(
         app.take_answers()[0].2,
@@ -993,7 +1010,7 @@ fn request_text_is_sanitized_and_spawn_requires_explicit_allow() {
     app.apply_daemon_frame(&json!({"type":"hello", "session_id":"one", "model":"test"}));
     app.apply_daemon_frame(&json!({"type":"event", "session_id":"one", "event":{"type":"needs_input", "data":{
         "id":"spawn-1", "kind":"spawn", "title":"Start child?\u{1b}[31m", "task":"Do work\u{202e} safely"}}}));
-    let rendered = screen(&app, 90, 25);
+    let rendered = read_request(&mut app);
     assert!(rendered.contains("Do work"));
     assert!(!rendered.contains('\u{1b}'));
     assert!(!rendered.contains('\u{202e}'));
@@ -1026,7 +1043,7 @@ fn question_dialog_shows_full_question_header_and_descriptions_with_scroll() {
     for _ in 0..3 {
         app.handle(key(KeyCode::PageDown, KeyModifiers::NONE));
     }
-    assert!(screen(&app, 90, 25).contains("Last line of option detail"));
+    assert!(read_request(&mut app).contains("Last line of option detail"));
     app.handle(key(KeyCode::Char('2'), KeyModifiers::NONE));
     assert_eq!(
         app.take_answers()[0].2,

@@ -162,12 +162,14 @@ fn missing_cli_executable_keeps_api_fallback_usable_and_pin_refuses_before_jev()
 }
 
 #[test]
-fn native_cli_missing_usage_or_wrong_model_blocks_future_work_and_resume_replay() {
+fn native_cli_missing_usage_or_wrong_model_keeps_the_turn_out_of_the_conversation() {
     for (provider,mode) in [("claude","missing-usage"),("codex","missing-usage"),("claude","wrong-model"),("codex","wrong-model"),("claude","excess-usage"),("codex","excess-usage")] {
         let env=Env::new();env.mode(mode);let server=Server::new(||"ds".into());let mut daemon=env.daemon(&server,false,true);
         daemon.call("set_model",json!({"model":provider}));let originals=env.originals();let result=daemon.prompt("unverified worker task");assert_eq!(result["data"]["is_error"],true,"{provider}/{mode}: {result}");
-        assert_eq!(env.originals(),originals);assert_eq!(env.state()["worker"]["accounting_unknown"],true);assert!(env.state()["pending_cli"].is_object());assert_eq!(daemon.prompt("blocked retry")["type"],"turn_refused");
-        daemon.stop();let calls=env.capture().len();let mut resumed=env.daemon(&server,true,true);assert_eq!(resumed.prompt("do not replay")["type"],"turn_refused");assert_eq!(env.capture().len(),calls);resumed.stop();
+        assert_eq!(env.originals(),originals);assert_eq!(env.state()["worker"]["accounting_unknown"],false);assert!(env.state()["pending_cli"].is_null());
+        assert_eq!(env.state()["worker"]["cli_turns"],0);assert_eq!(env.state()["receipts"][0]["complete"],false);
+        daemon.stop();let calls=env.capture().len();env.mode("ok");let mut resumed=env.daemon(&server,true,true);assert_eq!(env.capture().len(),calls,"nothing is replayed");
+        assert_eq!(resumed.prompt("new request")["data"]["is_error"],false);assert!(!env.originals().windows(10).any(|part|part==b"unverified"));resumed.stop();
     }
 }
 
@@ -176,7 +178,7 @@ fn native_worker_source_change_keeps_external_edit_and_blocks_later_paid_work() 
     for provider in ["claude","codex"] {
         let env=Env::new();env.mode("source-change");let server=Server::new(||"ds".into());let mut daemon=env.daemon(&server,false,true);
         daemon.call("set_model",json!({"model":provider}));let terminal=daemon.prompt("canonical source must match");
-        assert_eq!(terminal["data"]["is_error"],true);assert_eq!(terminal["data"]["accounting_unknown"],true);
+        assert_eq!(terminal["data"]["is_error"],true);assert_eq!(terminal["data"]["accounting_unknown"],false);
         let edited=env.originals();let messages:Value=serde_json::from_slice(&edited).unwrap();
         assert_eq!(messages["messages"].as_array().unwrap().len(),1);assert!(messages.to_string().contains("external canonical edit"));
         let posts=server.posts().len();let calls=env.capture().len();assert_eq!(daemon.prompt("refuse source drift")["type"],"turn_refused");
@@ -197,7 +199,7 @@ fn changed_auth_or_effort_is_ineligible_and_auth_change_after_jev_submits_no_cli
 }
 
 #[test]
-fn interrupted_native_workers_release_processes_and_withhold_replay() {
+fn interrupted_native_workers_release_processes_and_the_session_goes_on_without_replay() {
     for provider in ["claude","codex"] {
         let env=Env::new();env.mode("hold");let server=Server::new(||"ds".into());let mut daemon=env.daemon(&server,false,true);
         daemon.call("set_model",json!({"model":provider}));let originals=env.originals();daemon.start("interrupt an admitted worker");
@@ -212,9 +214,9 @@ fn interrupted_native_workers_release_processes_and_withhold_replay() {
         wait(||env.capture().iter().any(|row|row["kind"]=="peer-result"));
         let capture=env.capture();let pid=capture.iter().find(|row|row["kind"]=="prompt"||row["kind"]=="turn/start").unwrap()["pid"].as_u64().unwrap();
         daemon.id+=1;send(&mut daemon.socket,json!({"type":"call","id":daemon.id,"method":"interrupt","params":{}}));
-        let terminal=daemon.finish();assert_eq!(terminal["data"]["is_error"],true);assert_eq!(terminal["data"]["accounting_unknown"],true);
-        wait(||!Path::new(&format!("/proc/{pid}")).exists());assert_eq!(env.originals(),originals);assert!(env.state()["pending_cli"].is_object());
-        daemon.stop();let calls=env.capture().len();let mut resumed=env.daemon(&server,true,true);
-        assert_eq!(resumed.prompt("never replay interrupted CLI")["type"],"turn_refused");assert_eq!(env.capture().len(),calls);resumed.stop();
+        let terminal=daemon.finish();assert_eq!(terminal["data"]["is_error"],true);assert_eq!(terminal["data"]["accounting_unknown"],false);
+        wait(||!Path::new(&format!("/proc/{pid}")).exists());assert_eq!(env.originals(),originals);assert!(env.state()["pending_cli"].is_null());
+        daemon.stop();let calls=env.capture().len();env.mode("ok");let mut resumed=env.daemon(&server,true,true);assert_eq!(env.capture().len(),calls,"nothing is replayed");
+        assert_eq!(resumed.prompt("new request")["data"]["is_error"],false);resumed.stop();
     }
 }

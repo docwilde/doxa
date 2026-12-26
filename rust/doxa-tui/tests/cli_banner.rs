@@ -36,6 +36,10 @@ fn help_and_version_aliases_share_greek_banner_and_exact_package_identity() {
         }
     }
     let help = help.unwrap();
+    // The two keys have swapped their meaning once; the help must follow.
+    let flowing = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flowing.contains("Ctrl+W closes the active tab and hides it from the rail without stopping its daemon"));
+    assert!(flowing.contains("Ctrl+X stops the active daemon and asks first"));
     for inventory in ["Usage\n  doxa [COMMAND] [options]", "Commands:", "settings set KEY VALUE", "codegraph", "Rust/Python syntax", "fleet ...", "remote tui URL", "--router-config"] {
         assert!(help.contains(inventory), "missing help entry {inventory}");
     }

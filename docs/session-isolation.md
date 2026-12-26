@@ -67,10 +67,25 @@ gateway fails closed. There is no bridge, direct DNS/IP or open-network fallback
 | Codex | `api.openai.com`, `chatgpt.com`, `auth.openai.com` |
 
 These fixed lists cover provider inference and refresh for Codex account
-authentication. Sign in to Codex on the host before launch. For an isolated
-Claude worker, supply `ANTHROPIC_API_KEY`. Custom gateways, Bedrock/Vertex, registry
+authentication. Sign in on the host: `doxa auth login codex` for Codex and
+`doxa auth login claude` for Claude. See [Claude in Docker](#claude-in-docker).
+Custom gateways, Bedrock/Vertex, registry
 downloads, telemetry and arbitrary redirect destinations are not added to these
 lists. Rebuild the reviewed worker image after upgrading DOXA.
+
+### Claude in Docker
+
+A `docker-open` or `docker-offline` session uses the Claude login of DOXA's
+private profile on the host. It receives the access token alone, never the
+refresh token: that one works once, so a copy that renewed itself would sign out
+the host. The host renews the login before it ends, without a model request, and
+running sessions read the new token by themselves. A sign-in or sign-out on the
+host reaches them as well. The token is removed when the session stops.
+
+An access token is valid for up to eight hours. Until then, programs in the
+container can read it and use your Claude account with it. To keep the
+subscription out of containers, set `ANTHROPIC_API_KEY`; it takes precedence.
+ROOT-controlled sessions accept only that key.
 
 The gateway checks exact CONNECT authority and TLS SNI, resolves on the host and
 connects only to that checked public address. Other hosts, private/reserved IPs,
@@ -152,8 +167,8 @@ shared Git metadata, peer registry, LORE store, SSH agent or Docker socket.
 The image filesystem is read-only; capabilities are dropped and
 no-new-privileges is enabled. Root inside a rootless container maps to its
 unprivileged host Engine owner, and a real write probe verifies this mapping.
-Codex receives its selected credential snapshot. Claude uses the configured
-API key. Worker tools can read credentials available to their provider. Canonical
+Codex receives its selected credential snapshot, again after a later sign-in on
+the host. Claude receives an access token or the configured API key. Worker tools can read credentials available to their provider. Canonical
 DOXA transcripts, LORE, approvals and peer routing remain in the host daemon.
 
 ## ROOT-controlled hardened sessions

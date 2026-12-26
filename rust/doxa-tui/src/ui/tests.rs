@@ -1340,6 +1340,50 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn the_stop_key_asks_only_when_work_would_be_lost() {
+        // The stop looks this name up in the real registry of whoever runs the tests.
+        const ID: &str = "stop-key-fixture-7d1c2b9a4e6f";
+        let stop = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        let press = |app: &mut App, c| app.handle(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        let open = |hello: serde_json::Value| {
+            let mut app = App { size: Rect::new(0, 0, 100, 28), ..Default::default() };
+            let mut frame = json!({"type":"hello","session_id":ID,"engine":"claude","cwd":"/repo"});
+            frame.as_object_mut().unwrap().extend(hello.as_object().unwrap().clone());
+            app.apply_daemon_frame(&frame);
+            app
+        };
+        // Idle: nothing is lost, so the key stops at once, as before.
+        let mut app = open(json!({}));
+        app.handle(stop.clone());
+        assert!(app.stop_confirmation.is_none() && app.session_stop_pending.is_some());
+        for busy in [json!({"running":true}), json!({"queued":1})] {
+            let mut app = open(busy);
+            app.handle(stop.clone());
+            assert_eq!(app.stop_confirmation.as_deref(), Some(ID));
+            assert!(app.session_stop_pending.is_none());
+            assert!(painted_at(&app, 100, 28).contains("The running turn and waiting prompts are lost"));
+            press(&mut app, 'n');
+            assert!(app.stop_confirmation.is_none() && app.session_stop_pending.is_none());
+            app.handle(stop.clone());
+            press(&mut app, 'y');
+            assert!(app.session_stop_pending.is_some() && app.pending_stops.is_empty());
+        }
+        // A prompt that is still on its way counts, and so does a waiting request,
+        // which must not take the keys of the dialog.
+        let mut app = open(json!({}));
+        app.pending_prompts.push((ID.into(), "next".into()));
+        app.handle(stop.clone());
+        assert!(app.stop_confirmation.is_some());
+        let mut app = open(json!({}));
+        app.apply_daemon_frame(&json!({"type":"event","session_id":ID,"event":{"type":"needs_input","data":{"id":"r","kind":"permission","tool_name":"Bash"}}}));
+        read_request(&mut app);
+        app.handle(stop);
+        assert!(app.stop_confirmation.is_some());
+        app.handle(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(app.stop_confirmation.is_none() && app.pending_answers.is_empty() && app.session_stop_pending.is_none());
+    }
+
+    #[test]
     fn refused_stop_keeps_session_live_and_draft_intact() {
         let mut app = App::default();
         app.apply_daemon_frame(&json!({"type":"hello", "session_id":"first"}));
@@ -1858,7 +1902,9 @@ for line in sys.stdin:
             })).unwrap());
             app.handle(Event::Key(KeyEvent::new(code, modifiers)));
             assert!(app.pending_answers.is_empty());
-            painted_at(&app, 100, 30);
+            app.input.clear();
+            app.input_cursor = 0;
+            read_request(&mut app);
             assert!(app.input_requests[0].review_complete.get());
             if code == KeyCode::Enter {
                 app.handle(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
@@ -1875,11 +1921,177 @@ for line in sys.stdin:
         app.input_requests.push(InputRequest::from_event("parent", &json!({
             "id":"incomplete", "kind":"spawn", "task":"Review", "require_full_review":true
         })).unwrap());
-        painted_at(&app, 100, 30);
+        read_request(&mut app);
         app.handle(Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
         assert!(app.pending_answers.is_empty());
         app.handle(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert_eq!(app.pending_answers[0].2, json!({"decision":"deny"}));
+    }
+
+    #[test]
+    fn typing_goes_on_into_the_draft_when_a_request_opens() {
+        let requests = [
+            json!({"id":"r","kind":"permission","tool_name":"Bash","input_summary":"rm -rf ./build ./data"}),
+            json!({"id":"r","kind":"permission","tool_name":"Bash","input_summary":"rm -rf ./build ./data","require_full_review":true}),
+            json!({"id":"r","kind":"permission","tool_name":"ExitPlanMode","input_summary":"the plan","require_full_review":true}),
+            json!({"id":"r","kind":"permission","tool_name":doxa_engines::peer_tools::SEND,"input_summary":"to: builder","require_full_review":true}),
+            json!({"id":"r","kind":"spawn","title":"Start?","task":"Review","body":"Engine: codex","require_full_review":true}),
+            json!({"id":"r","kind":"ask_user","questions":[{"question":"Delete it?","options":[{"label":"Yes"},{"label":"No"}]}]}),
+            json!({"id":"r","kind":"ask_user","questions":[{"question":"Why?","options":[]}]}),
+        ];
+        for (session, data) in requests.iter().map(|data| ("s", data)).chain([("host~s", &requests[0])]) {
+            let mut app = App::default();
+            app.handle(Event::Resize(120, 40));
+            app.apply_daemon_frame(&json!({"type":"hello","session_id":session,"engine":"claude","cwd":"/repo"}));
+            // The terminal loop paints after every key and every daemon frame.
+            let typed = |app: &mut App, text: &str| for c in text.chars() {
+                app.handle(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+                painted_at(app, 120, 40);
+            };
+            typed(&mut app, "please ");
+            app.apply_daemon_frame(&json!({"type":"event","session_id":session,"event":{"type":"needs_input","data":data}}));
+            painted_at(&app, 120, 40);
+            typed(&mut app, "also add 2 longer tests");
+            for code in [KeyCode::Enter, KeyCode::Esc] {
+                app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+            }
+            assert!(app.pending_answers.is_empty(), "{data}: {:?}", app.pending_answers);
+            assert_eq!(app.input, "please also add 2 longer tests", "{data}");
+            assert!(app.pending_prompts.is_empty());
+        }
+    }
+
+    fn app_with_request(draft: &str, data: serde_json::Value) -> App {
+        let mut app = App::default();
+        app.rail_visible = false;
+        app.handle(Event::Resize(100, 34));
+        app.apply_daemon_frame(&json!({"type":"hello","session_id":"s","engine":"claude","cwd":"/repo"}));
+        app.input = draft.into();
+        app.input_cursor = draft.len();
+        app.apply_daemon_frame(&json!({"type":"event","session_id":"s","event":{"type":"needs_input","data":data}}));
+        painted_at(&app, 100, 34);
+        app
+    }
+
+    #[test]
+    fn a_request_answers_only_after_it_was_in_sight_and_the_keyboard_quiet() {
+        let command = json!({"id":"r","kind":"permission","tool_name":"Bash","input_summary":"rm file"});
+        let press = |app: &mut App, code| { app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))); painted_at(app, 100, 34); };
+        // Too early: the letter is text, and the other keys only say why.
+        let mut app = app_with_request("", command.clone());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.pending_answers.is_empty() && app.notice.contains("just opened"), "{}", app.notice);
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!((app.input.as_str(), app.pending_answers.len()), ("d", 0));
+        press(&mut app, KeyCode::Backspace);
+        // In sight for long enough, but a key was pressed a moment ago.
+        app.input_requests[0].shown.set(Instant::now().checked_sub(Duration::from_secs(5)));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.pending_answers.is_empty());
+        // A letter that is no answer starts a prompt, and the next one belongs to it.
+        app.pass_request_pause();
+        for c in "make it so".chars() { press(&mut app, KeyCode::Char(c)); }
+        assert_eq!((app.input.as_str(), app.pending_answers.len()), ("make it so", 0));
+        app.input.clear();
+        app.input_cursor = 0;
+        // A look at another tab starts the pause again.
+        app.pass_request_pause();
+        app.groups[0].tabs.push("other".into());
+        for active in [1, 0] { app.groups[0].active = active; painted_at(&app, 100, 34); }
+        press(&mut app, KeyCode::Esc);
+        assert!(app.pending_answers.is_empty());
+        // Moving the choice does not count as typing.
+        app.pass_request_pause();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.pending_answers[0].2, json!({"decision":"deny"}));
+        // What follows while the answer is on its way is text again.
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!((app.input.as_str(), app.pending_answers.len()), ("a", 1));
+        // The next question of the same request has not been read either.
+        let mut app = app_with_request("", json!({"id":"q","kind":"ask_user","questions":[
+            {"question":"Color?","options":[{"label":"Red"},{"label":"Blue"}]},{"question":"Delete?","options":[{"label":"Yes"}]}]}));
+        app.pass_request_pause();
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!((app.input_requests[0].step, app.input.as_str(), app.pending_answers.len()), (1, "1", 0));
+    }
+
+    #[test]
+    fn an_unfinished_draft_needs_a_step_into_the_request_first() {
+        let command = json!({"id":"r","kind":"permission","tool_name":"Bash","input_summary":"rm file"});
+        let hint = "Tab or click here to answer · unfinished draft";
+        let press = |app: &mut App, code| { app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))); painted_at(app, 100, 34); };
+        let mut app = app_with_request("draft", command.clone());
+        assert!(painted_at(&app, 100, 34).contains(hint));
+        // Tab while still typing completes nothing and enters nothing.
+        press(&mut app, KeyCode::Tab);
+        assert!(painted_at(&app, 100, 34).contains(hint));
+        app.pass_request_pause();
+        for code in [KeyCode::Enter, KeyCode::Esc] { press(&mut app, code); app.pass_request_pause(); }
+        assert!(app.pending_answers.is_empty() && app.pending_prompts.is_empty() && app.notice.contains("Tab"));
+        press(&mut app, KeyCode::Tab);
+        assert!(!painted_at(&app, 100, 34).contains(hint));
+        // Right after Tab an answer waits for the pause. Text goes back to the draft.
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!((app.input.as_str(), app.pending_answers.len()), ("draft", 0));
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.input, "drafts");
+        assert!(painted_at(&app, 100, 34).contains(hint));
+        app.pass_request_pause();
+        press(&mut app, KeyCode::Tab);
+        app.pass_request_pause();
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.pending_answers[0].2, json!({"decision":"allow"}));
+        assert_eq!(app.input, "drafts");
+
+        // Attached files are a draft too.
+        let mut app = app_with_request("", command.clone());
+        app.prompt_attachments.insert(app.prompt_owner(), vec![doxa_input::Attachment::from_source("a.txt", b"text".to_vec()).unwrap()]);
+        app.pass_request_pause();
+        press(&mut app, KeyCode::Enter);
+        assert!(app.pending_answers.is_empty() && painted_at(&app, 100, 34).contains(hint));
+
+        // The mouse needs no step, but the request must have been in sight.
+        let click = |app: &mut App, text: &str| {
+            let screen = painted_at(app, 100, 34);
+            let (row, line) = screen.lines().enumerate().find(|(_, line)| line.contains(text)).unwrap();
+            let column = line[..line.find(text).unwrap()].chars().count() as u16;
+            app.handle(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column, row: row as u16, modifiers: KeyModifiers::NONE }));
+        };
+        let mut app = app_with_request("draft", command.clone());
+        click(&mut app, "Deny · D");
+        assert!(app.pending_answers.is_empty() && app.notice.contains("just opened"));
+        app.pass_request_pause();
+        click(&mut app, "rm file");
+        assert!(app.pending_answers.is_empty() && !painted_at(&app, 100, 34).contains(hint));
+        click(&mut app, "Deny · D");
+        assert_eq!(app.pending_answers[0].2, json!({"decision":"deny"}));
+
+        // A typed answer goes into its own field at once. Only sending it waits.
+        let mut app = app_with_request("draft", json!({"id":"q","kind":"ask_user","questions":[{"question":"Why?","options":[]}]}));
+        assert!(painted_at(&app, 100, 34).contains("> draft"));
+        app.pass_request_pause();
+        press(&mut app, KeyCode::Tab);
+        for c in "add 1".chars() { press(&mut app, KeyCode::Char(c)); }
+        assert_eq!((app.input.as_str(), app.input_requests[0].free_text.as_str()), ("draft", "add 1"));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.pending_answers.is_empty());
+        app.pass_request_pause();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.pending_answers[0].2["answers"]["Why?"], "add 1");
+    }
+
+    #[test]
+    fn a_request_under_a_full_screen_view_takes_no_keys() {
+        let mut app = app_with_request("", json!({"id":"r","kind":"permission","tool_name":"Bash","input_summary":"rm file"}));
+        app.map_modal = true;
+        painted_at(&app, 100, 34);
+        app.last_key = None;
+        app.handle(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(!app.map_modal && app.pending_answers.is_empty());
+        painted_at(&app, 100, 34);
+        assert!(!app.input_requests[0].in_sight(Instant::now()));
     }
 
     #[test]
@@ -1894,10 +2106,11 @@ for line in sys.stdin:
                 "id":"r","kind":"permission","tool_name":"lscpu","input_summary":input,"require_full_review":true}}}));
             app
         };
-        let press = |app: &mut App, code| { painted_at(app, 100, 34); app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))); };
+        let press = |app: &mut App, code| { read_request(app); app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))); };
         let wait = |app: &mut App| app.input_requests[0].read_on = Some(Instant::now() - Duration::from_secs(1));
         let click = |app: &mut App, text: &str| {
             let screen = painted_at(app, 100, 34);
+            app.pass_request_pause();
             let (row, line) = screen.lines().enumerate().find(|(_, line)| line.contains(text)).unwrap_or_else(|| panic!("{text}\n{screen}"));
             let column = line[..line.find(text).unwrap()].chars().count() as u16;
             app.handle(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column, row: row as u16, modifiers: KeyModifiers::NONE }));
@@ -1988,6 +2201,7 @@ for line in sys.stdin:
         let (body, _, _) = input_request_body(&app.input_requests[0], 90);
         assert!(!body.contains("Title:") && !body.contains("Tool:") && !body.contains("Input:"));
         assert!(body.contains("Always approve this tool"));
+        read_request(&mut app);
         app.handle(Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
         assert_eq!(app.pending_answers[0].2["scope"], "session");
         assert!(app.permission_grants.is_empty());
@@ -2012,7 +2226,10 @@ for line in sys.stdin:
         app.apply_daemon_frame(&event("needs_input", request("first")));
         app.handle(Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
         assert!(app.pending_answers.is_empty(), "review remains mandatory");
+        app.input.clear();
+        app.input_cursor = 0;
         assert!(painted_at(&app, 100, 30).contains(doxa_engines::peer_tools::LIST));
+        read_request(&mut app);
         app.handle(Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
         assert_eq!(app.pending_answers[0].2, json!({"decision":"allow"}));
         assert!(app.input_requests[0].sending);
@@ -2023,7 +2240,7 @@ for line in sys.stdin:
         assert_eq!(app.input_requests.len(), 1);
         assert_eq!(app.input_requests[app.active_request_index().unwrap()].id, "second");
         assert!(!app.input_requests[0].sending);
-        painted_at(&app, 100, 30);
+        read_request(&mut app);
         app.handle(Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
         assert_eq!(app.pending_answers, vec![("glm-peer".into(), "second".into(), json!({"decision":"allow"}))]);
         app.apply_daemon_frame(&event("needs_input_resolved", json!({"id":"second"})));
@@ -2044,6 +2261,7 @@ for line in sys.stdin:
             app.apply_daemon_frame(&request("first"));
             assert!(!app.input_requests[0].can_grant_for_session());
             assert!(!input_request_body(&app.input_requests[0], 90).0.contains("Always approve"));
+            read_request(&mut app);
             app.handle(Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
             assert!(app.pending_answers.is_empty(), "{tool} must remain one-shot");
             app.permission_grants.insert(("codex-1".into(), tool.into()));
@@ -3320,6 +3538,12 @@ for line in sys.stdin:
             .collect::<Vec<_>>().join("\n")
     }
 
+    /// The request was in sight, and the keyboard quiet, for long enough.
+    fn read_request(app: &mut App) {
+        painted_at(app, app.size.width, app.size.height);
+        app.pass_request_pause();
+    }
+
     fn scrolled_picker_app() -> App {
         let mut app = App::default();
         app.rail_visible = false;
@@ -3758,6 +3982,7 @@ for line in sys.stdin:
         assert!(app.mouse(MouseEvent { kind: MouseEventKind::Moved,
             column: menu.x + 2, row: second, modifiers: KeyModifiers::NONE }));
         assert_eq!(app.input_requests[0].selected, 2);
+        read_request(&mut app);
         assert!(app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left),
             column: menu.x + 2, row: second, modifiers: KeyModifiers::NONE }));
         assert_eq!(app.pending_answers.len(), 1);

@@ -106,6 +106,19 @@ fn reviewed_native_fleet_missing_git_evidence_holds_supervisor_without_model_cal
 }
 
 #[test]
+fn a_killed_worker_is_lost_and_the_run_still_finishes() {
+    let fixture = Fixture::new(); let mut child = fixture.start("1");
+    let socket = PathBuf::from(fixture.wait_monitoring()["slots"][0]["socket_path"].as_str().unwrap());
+    let pid = socket.file_stem().unwrap().to_str().unwrap().rsplit('-').next().unwrap().parse::<libc::pid_t>().unwrap();
+    unsafe { assert_eq!(libc::kill(pid, libc::SIGKILL), 0); }
+    finish(&mut child);
+    let manifest = fixture.manifest();
+    assert_eq!((&manifest["phase"], &manifest["live"], &manifest["quiesced"]), (&json!("finished"), &json!(false), &json!(true)));
+    assert_eq!((&manifest["slots"][0]["phase"], &manifest["slots"][1]["phase"]), (&json!("lost"), &json!("dispatched")));
+    assert!(socket.exists(), "nothing but the dead process proves this teardown");
+}
+
+#[test]
 fn controller_interrupt_reaches_verified_slot_teardown() {
     let fixture = Fixture::new(); let mut child = fixture.start("30"); fixture.wait_monitoring();
     unsafe { assert_eq!(libc::kill(child.id() as libc::pid_t, libc::SIGINT), 0); }

@@ -5,6 +5,45 @@ them (`v0.1.0` … `v1.19.0`); the 1.x ranges below are derived from that
 history, not written from memory. Rust alpha and beta tags identify previews;
 the stable 2.0 release has not been cut.
 
+## 2.0.0-beta.105 — 2026-12-26
+
+**Sign-in in Docker sessions**
+
+- Fix Claude in `docker-open` and `docker-offline` asking for `/login`. The container gets the short-lived access token, never the renewal token; DOXA renews it on the host while the session runs.
+- A later `doxa auth login codex` reaches existing Docker sessions when they continue. A broken link in a skills folder no longer stops Claude sessions.
+
+**Requests and keys**
+
+- A request takes a key only after 0.7 seconds in view without typing; letters typed earlier stay in the draft. With an unfinished draft, press Tab or click the request first.
+- Ctrl+X asks before it stops a session with a running turn, an open request or queued prompts.
+
+**Codex sessions**
+
+- Stopping a Codex session during a turn no longer closes it for good. A Codex process that ended while idle is started again on the same thread.
+- An approval may wait as long as needed; only the time Codex works counts towards the hour.
+- With memory off, Codex and Claude can compact. With memory on, a failed review ends only that turn.
+
+**Claude, DeepSeek, GLM and Router**
+
+- A large PDF or several screenshots no longer end a Claude session for good. The transcript names what it leaves out.
+- DeepSeek, GLM and Router refuse a prompt whose answer would no longer fit before it is billed, and name `/compact`.
+- One failed or interrupted request no longer locks a Router session. Its reservation counts as spent, and `/usage accept` works in the Router.
+
+**Fleets**
+
+- A fleet goes on when one session fails: the controller joins it again or marks it `lost`. A failed review call counts as spent, and `fleet continue` works again.
+- Accept host test receipts of a locally built worker image (`sha256:…`), so its workers can report completion.
+
+**Settings, tabs and memory**
+
+- DOXA names a `config.toml` it cannot read and starts nothing, so limits always apply. If yours is a symbolic link, replace it with a regular file.
+- A default effort no longer stops engines that do not know the level. In a project with 256 tabs a new session replaces the tab closed longest ago.
+- Update LORE from 0.62.44 to **0.63.3**: search finds words with letters outside ASCII, and `lore index` holds the store for about 0.2 seconds at a time.
+
+**Not covered**
+
+- `fleet resume` refuses a run with a lost session. Claude in `docker-hardened` still needs `ANTHROPIC_API_KEY`.
+
 ## 2.0.0-beta.104 — 2026-12-24
 
 **Code graph in Docker sessions**

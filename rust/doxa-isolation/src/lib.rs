@@ -40,6 +40,8 @@ pub mod root_client;
 pub mod socket_budget;
 pub use source_git::staged_diff;
 pub use disk::{check_disk_budget, DiskSnapshot};
+mod private_directory;
+pub use private_directory::PrivateDirectory;
 pub fn check_turn_budget(manifest:&Manifest)->io::Result<()> {
     if manifest.profile==Profile::DockerHardened {root_client::guard(manifest)}
     else if manifest.profile.docker(){check_disk_budget(manifest).map(|_|())}else{Ok(())}
@@ -445,6 +447,23 @@ pub fn create_args(manifest: &Manifest) -> io::Result<Vec<OsString>> {
     Ok(args)
 }
 
+fn copy_codex_login(source: &Path, destination: &Path) -> io::Result<()> {
+    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(source) {
+        Ok(file) => file, Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()), Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    // The session renews its copy by itself. Only a later sign-in on the
+    // host replaces it: the old login may be gone for good.
+    if fs::symlink_metadata(destination.join("auth.json")).is_ok_and(|copy| copy.is_file()
+        && copy.modified().is_ok_and(|copied| meta.modified().is_ok_and(|signed_in| signed_in <= copied))) {
+        return Ok(());
+    }
+    if !meta.is_file() || meta.uid() != unsafe {libc::geteuid()} || meta.nlink() != 1 || meta.len() > 1024*1024 { return Err(error("unsafe Codex authentication snapshot")); }
+    let mut bytes = Vec::new(); file.take(1024*1024+1).read_to_end(&mut bytes)?;
+    let value:Value = serde_json::from_slice(&bytes)?;
+    if !value.is_object() { return Err(error("invalid Codex authentication snapshot")); }
+    PrivateDirectory::open(destination)?.write("auth.json", &bytes)
+}
 pub struct Runtime {
     path: PathBuf, manifest: Manifest, migration_stop: bool,
     providers: std::sync::Mutex<std::collections::BTreeMap<String, Option<egress::EgressGateway>>>,
@@ -555,18 +574,7 @@ impl Runtime {
         let source = std::env::var_os("CODEX_HOME").map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".codex")))
             .ok_or_else(|| error("Codex auth home missing"))?.join("auth.json");
-        let target = destination.join("auth.json");
-        if target.exists() { return Ok(()); }
-        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(source) {
-            Ok(file) => file, Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()), Err(e) => return Err(e),
-        };
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.uid() != unsafe {libc::geteuid()} || meta.nlink() != 1 || meta.len() > 1024*1024 { return Err(error("unsafe Codex authentication snapshot")); }
-        let mut bytes = Vec::new(); file.take(1024*1024+1).read_to_end(&mut bytes)?;
-        let value:Value = serde_json::from_slice(&bytes)?;
-        if !value.is_object() { return Err(error("invalid Codex authentication snapshot")); }
-        let mut output = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(target)?;
-        output.write_all(&bytes)?; output.sync_all()
+        copy_codex_login(&source, &destination)
     }
     /// Router resolves CLI families from reviewed configuration. Validate the
     /// whole set before any credential snapshot; model-provided program names
@@ -894,4 +902,33 @@ pub fn isolate_command(command: Command, provider: &str) -> io::Result<Command> 
         isolated.arg(mapped);
     }
     Ok(isolated)
+}
+
+#[cfg(test)]
+mod login_copy_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn login(path: &Path, text: &str, age: u64) {
+        fs::write(path, format!("{{\"fixture\":\"{text}\"}}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+    }
+    #[test]
+    fn a_later_codex_login_replaces_the_copy_and_an_older_one_does_not() {
+        let root = tempfile::tempdir().unwrap();
+        let (host, session) = (root.path().join("auth.json"), root.path().join("codex"));
+        fs::create_dir(&session).unwrap();
+        let copy = || fs::read_to_string(session.join("auth.json")).unwrap();
+        copy_codex_login(&host, &session).unwrap();
+        assert!(!session.join("auth.json").exists());
+        login(&host, "first", 60); copy_codex_login(&host, &session).unwrap();
+        assert!(copy().contains("first"));
+        // Renewed inside the session, after the login on the host.
+        login(&session.join("auth.json"), "renewed", 30); copy_codex_login(&host, &session).unwrap();
+        assert!(copy().contains("renewed"));
+        login(&host, "second", 10); copy_codex_login(&host, &session).unwrap();
+        assert!(copy().contains("second"));
+        assert_eq!(fs::metadata(session.join("auth.json")).unwrap().mode() & 0o777, 0o600);
+    }
 }
